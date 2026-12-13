@@ -23,6 +23,17 @@ WorkBuddy provider for **DeepSeek Harness** (dsh). Install it and every WorkBudd
 
 ## Install
 
+**From the release** (recommended — the tarball ships the portable Python runtime and the farmer deps, so nothing else is needed):
+
+1. Download `dsh-wb-farm-1.0.0.tgz` from [Releases](https://github.com/shinplus999/dsh-wb-farm/releases).
+2. Install it:
+
+```powershell
+dsh plugin --profile desktop add "file:$PWD\dsh-wb-farm-1.0.0.tgz"
+```
+
+**From source** (needs `engine/python` present, see *Building a tarball* below):
+
 ```powershell
 npm pack
 dsh plugin --profile desktop add "file:$PWD\dsh-wb-farm-1.0.0.tgz"
@@ -31,6 +42,17 @@ dsh plugin --profile desktop add "file:$PWD\dsh-wb-farm-1.0.0.tgz"
 Restart DeepSeek Harness, then open **Settings → WorkBuddy**.
 
 Use a `file:` tarball, not `link:` — the desktop app rewrites `package.json` on boot and prunes `link:` dependencies.
+
+### Building a tarball
+
+`engine/python` (portable Python 3.12 + pip + the farmer deps) is a build artefact and is **not** in the repo. To build a self-contained tarball, drop a portable Python there first:
+
+```
+engine/python/python.exe
+engine/python/Lib/site-packages/  # pip install patchright PyYAML httpx[socks] pyotp rich playwright
+```
+
+then run `npm pack`. Without it the tarball still works, but the first sign-up has to install the deps with the machine's own Python.
 
 ## First run
 

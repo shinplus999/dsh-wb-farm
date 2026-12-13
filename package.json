@@ -32,11 +32,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/<you>/dsh-wb-farm.git"
+    "url": "git+https://github.com/shinplus999/dsh-wb-farm.git"
   },
-  "homepage": "https://github.com/<you>/dsh-wb-farm#readme",
+  "homepage": "https://github.com/shinplus999/dsh-wb-farm#readme",
   "bugs": {
-    "url": "https://github.com/<you>/dsh-wb-farm/issues"
+    "url": "https://github.com/shinplus999/dsh-wb-farm/issues"
   },
   "dsh": {
     "bundle": {
