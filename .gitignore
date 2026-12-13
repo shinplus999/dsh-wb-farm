@@ -1,0 +1,29 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build artefacts
+*.tgz
+dsh-workbuddy*.zip
+dist/
+
+# bundled runtime (built, not source)
+engine/python/
+engine/wb/accounts/
+engine/wb/data/
+engine/farmer/data/
+engine/farmer/profiles/
+engine/farmer/out/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# logs & local state
+*.log
+*.bak
+*.bak-*
+exports/
+.tmp/

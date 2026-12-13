@@ -1,0 +1,6 @@
+playwright==1.49.1
+patchright==1.64.4
+PyYAML==6.0.2
+httpx[socks]==0.27.2
+pyotp==2.9.0
+rich==13.9.4

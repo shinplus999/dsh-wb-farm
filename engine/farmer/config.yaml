@@ -1,0 +1,179 @@
+# ============================================================
+# workbuddy-farmer — cấu hình chính
+# ============================================================
+
+workbuddy:
+  base_url: "https://www.workbuddy.ai"
+  ref_link: "https://workbuddy.ai/invite?code=YOUR_REF_CODE"
+  use_google_oauth: true
+  activated_paths:
+    - "/dashboard"
+    - "/console/chat"
+    - "/workspace"
+    - "/onboarding/done"
+
+activation:
+  enabled: true                 # bắt buộc chat 1 câu với model Max mới tính active
+  require_model_max: true
+  message: "Xin chào, bạn giúp được gì cho tôi?"
+  chat_timeout_ms: 90000
+  response_timeout_s: 150
+
+browser:
+  # patchright = Playwright đã vá leak CDP. Playwright thuần bị Google chặn
+  # ("Trình duyệt hoặc ứng dụng này có thể không an toàn") ngay cả khi không stealth.
+  engine: "patchright"          # patchright | playwright
+  stealth: false                # init script chống fingerprint; BẬT lại sẽ làm Google chặn
+  headless: true                # login/warm-up nên để false
+  channel: "chrome"
+  locale: "vi-VN"
+  timezone: "Asia/Ho_Chi_Minh"
+  slow_mo_ms: 40
+  block_heavy_assets: false
+  block_hosts:
+    - "googletagmanager.com"
+    - "google-analytics.com"
+    - "doubleclick.net"
+    - "googlesyndication.com"
+    - "googleadservices.com"
+    - "facebook.net"
+    - "clarity.ms"
+    - "hotjar.com"
+    - "sentry.io"
+    - "amplitude.com"
+  navigation_timeout_ms: 45000
+  action_timeout_ms: 20000
+  direct_hosts:
+    - "download.codebuddy.ai"
+    - "codebuddy-1328495429.cos.accelerate.myqcloud.com"
+    - "cos.accelerate.myqcloud.com"
+
+run:
+  concurrency: 2
+  max_attempts: 3
+  delay_between_accounts: [8, 25]
+  screenshot_on_error: true
+  output_dir: "out"
+  profiles_dir: "profiles"
+  results_csv: "out/results.csv"
+  debug_trace: false
+
+proxy:
+  enabled: true
+  file: "data/proxies.txt"
+  strategy: "round_robin"
+  health_check_url: "https://ipinfo.io/json"
+  require_country: "VN"
+  health_check_before_run: true
+  max_failures: 2
+
+captcha:
+  enabled: true
+  provider: "capsolver"
+  api_key: "CAPSOLVER_KEY"
+  poll_interval_s: 3
+  timeout_s: 180
+
+imap:
+  enabled: false
+  host: "imap.gmail.com"
+  port: 993
+  search_from: "workbuddy"
+  link_regex: "https?://[^\\s\"'<>]*(verify|confirm|activate|token)[^\\s\"'<>]*"
+  timeout_s: 180
+
+selectors:
+  cookie_accept:
+    - 'button:has-text("Accept")'
+    - 'button:has-text("Chấp nhận")'
+    - 'button:has-text("Đồng ý")'
+    - '#onetrust-accept-btn-handler'
+
+  google_signup_button:
+    - '#social-google'
+    - 'a:has-text("Sign up with Google")'
+    - 'a:has-text("Continue with Google")'
+    - 'button:has-text("Google")'
+    - 'a[href*="accounts.google.com"]'
+    - 'a[href*="broker/google"]'
+
+  google_consent_checkbox:
+    - '#agree-policy-account-service'
+    - '#agree-policy-account-privacy'
+
+  signup_email_input:
+    - 'input[type="email"]'
+    - 'input[name="email"]'
+    - 'input[autocomplete="email"]'
+
+  signup_password_input:
+    - 'input[type="password"]'
+    - 'input[name="password"]'
+
+  fullname_input:
+    - 'input[name="name"]'
+    - 'input[name="fullName"]'
+    - 'input[name="full_name"]'
+    - 'input[placeholder*="name" i]'
+    - 'input[autocomplete="name"]'
+
+  company_input:
+    - 'input[name="company"]'
+    - 'input[name="organization"]'
+    - 'input[placeholder*="company" i]'
+
+  tos_checkbox:
+    - 'input[type="checkbox"][name*="terms" i]'
+    - 'input[type="checkbox"][name*="agree" i]'
+    - 'input[type="checkbox"]'
+
+  submit_button:
+    - 'button[type="submit"]'
+    - 'button:has-text("Create account")'
+    - 'button:has-text("Sign up")'
+    - 'button:has-text("Đăng ký")'
+    - 'button:has-text("Continue")'
+    - 'button:has-text("Tiếp tục")'
+
+  onboarding_skip:
+    - 'button:has-text("Skip")'
+    - 'button:has-text("Bỏ qua")'
+    - 'button:has-text("Later")'
+    - 'button[aria-label*="close" i]'
+
+  dashboard_markers:
+    - '[data-testid="dashboard"]'
+    - 'nav[role="navigation"]'
+    - 'a[href*="/dashboard"]'
+    - 'a[href*="/settings"]'
+    - 'text=Dashboard'
+    - 'text=Bảng điều khiển'
+
+  chat_input:
+    - 'textarea[placeholder]'
+    - 'div[contenteditable="true"]'
+    - '[role="textbox"]'
+    - 'textarea'
+  model_selector:
+    - 'button[aria-label*="model" i]'
+    - '[data-testid*="model" i]'
+    - 'div[role="combobox"]'
+    - 'button:has-text("Model")'
+    - 'button:has-text("Auto")'
+  model_option_max:
+    - '[role="option"]:has-text("Max")'
+    - 'li:has-text("Max")'
+    - 'div[role="menuitem"]:has-text("Max")'
+  send_button:
+    - 'button[aria-label*="send" i]'
+    - '[data-testid*="send" i]'
+    - 'button[type="submit"]'
+  stop_button:
+    - 'button[aria-label*="stop" i]'
+    - 'button:has-text("Stop")'
+
+  captcha_sitekey_selectors:
+    - '[data-sitekey]'
+    - 'div.g-recaptcha'
+    - 'div.h-captcha'
+    - 'div.cf-turnstile'

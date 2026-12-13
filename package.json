@@ -1,0 +1,73 @@
+{
+  "name": "dsh-wb-farm",
+  "version": "1.0.0",
+  "description": "WorkBuddy provider for DeepSeek Harness — all models, account pool, auto sign-up and activation, free→paid fallback, rotating proxy.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "engine",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workbuddy",
+    "provider",
+    "account-pool"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/<you>/dsh-wb-farm.git"
+  },
+  "homepage": "https://github.com/<you>/dsh-wb-farm#readme",
+  "bugs": {
+    "url": "https://github.com/<you>/dsh-wb-farm/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    },
+    "install": {
+      "preferred": "tarball"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dshTarget": "0.2.2-rc.1",
+  "dshTargets": [
+    "0.2.2-rc.3",
+    "0.2.2-rc.2",
+    "0.2.2-rc.1",
+    "0.2.1-rc.5",
+    "0.2.1-rc.3",
+    "0.2.1-rc.2",
+    "0.2.1-rc.1"
+  ]
+}
