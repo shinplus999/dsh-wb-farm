@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 /**
  * Test plugin không cần dsh thật: mock ctx (tools/webServer/effect), gọi apply(),
- * rồi gọi thẳng handler của /workbuddy và /workbuddy/api.
+ * rồi gọi thẳng handler của /workbuddy/api.
+ *
+ * Trang panel HTML riêng (/workbuddy) và tool workbuddy_panel đã bị xoá — UI giờ
+ * chỉ nằm trong Settings của dsh (lib/client.js), nên không còn assert cho chúng.
  *
  *   node scripts/test.mjs
  */
 import { Readable } from 'node:stream'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const tools = new Map()
 const routes = new Map()
@@ -35,7 +41,7 @@ const ok = (cond, label, extra = '') => {
 console.log('\n[tools]')
 ok(tools.size >= 6, 'đăng ký >= 6 tool', `(${tools.size}: ${[...tools.keys()].join(', ')})`)
 for (const n of ['workbuddy_status', 'workbuddy_renew', 'workbuddy_add_accounts',
-  'workbuddy_buy_mail', 'workbuddy_settings', 'workbuddy_proxy', 'workbuddy_panel']) {
+  'workbuddy_buy_mail', 'workbuddy_settings', 'workbuddy_proxy']) {
   ok(tools.has(n), 'có tool ' + n)
 }
 const sample = tools.get('workbuddy_status')
@@ -44,7 +50,6 @@ const rendered = sample.output.render({}, { text: 'x' })
 ok(Array.isArray(rendered) && rendered[0].type === 'text', 'render trả block text')
 
 console.log('\n[routes]')
-ok(routes.has('/workbuddy'), 'có route GET /workbuddy')
 ok(routes.has('/workbuddy/api'), 'có route POST /workbuddy/api')
 
 function fakeRes() {
@@ -56,15 +61,6 @@ function fakeRes() {
     end(body) { if (body !== undefined) chunks.push(Buffer.from(body)) },
     get body() { return Buffer.concat(chunks).toString('utf8') },
   }
-}
-
-// GET /workbuddy
-{
-  const res = fakeRes()
-  routes.get('/workbuddy')({ method: 'GET', headers: {}, socket: { remoteAddress: '127.0.0.1' } }, res)
-  ok(res.statusCode === 200, 'panel trả 200')
-  ok(/WorkBuddy/.test(res.body), 'panel có tiêu đề WorkBuddy', `(${res.body.length} bytes)`)
-  ok(/\/workbuddy\/api/.test(res.body), 'panel gọi API đúng đường dẫn')
 }
 
 // POST /workbuddy/api — status
@@ -96,7 +92,7 @@ async function callApi(op, extra = {}) {
 
 {
   const r = await callApi('khong-ton-tai')
-  ok(r.json?.ok === false && /không hỗ trợ/.test(r.json.error || ''), 'op lạ bị từ chối')
+  ok(r.json?.ok === false && /không hỗ trợ|unsupported/i.test(r.json.error || ''), 'op lạ bị từ chối')
 }
 
 {
@@ -109,6 +105,56 @@ async function callApi(op, extra = {}) {
   const res = fakeRes()
   await routes.get('/workbuddy/api')(req, res)
   ok(res.statusCode === 403, 'chặn request ngoài localhost')
+}
+
+{
+  // fast-login pool helpers (isolated temp farmerDir)
+  const { addMails, poolRows, removePoolMail } = await import('../lib/renew.js')
+  const tmp = mkdtempSync(join(tmpdir(), 'wb-pool-'))
+  try {
+    mkdirSync(join(tmp, 'src'), { recursive: true })
+    writeFileSync(join(tmp, 'src', 'main.py'), '# stub\n')
+    const cfg = { farmerDir: tmp }
+    const link = 'https://api999api.com/fast-login/?uid=test123'
+    const a1 = addMails(cfg, `${link}\na@gmail.com|pw|2FA`)
+    ok(a1.ok && a1.added === 2, 'addMails nhận cả link fast-login lẫn email|pass|2fa')
+    const a2 = addMails(cfg, link)
+    ok(a2.ok && a2.added === 0 && a2.skipped === 1, 'addMails chống trùng link fast-login')
+    const rows = poolRows(cfg).rows
+    ok(rows.length === 2 && rows[0].hasLink && rows[0].display === link, 'poolRows hiện đúng fast-login')
+    const rm = removePoolMail(cfg, rows[0].email)
+    ok(rm.ok && rm.removed === 1 && poolRows(cfg).rows.length === 1, 'removePoolMail xoá được dòng fast-login')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+{
+  // dán tay dòng cookie seller (JSON HTML-escape, value có '|') vào pool
+  const { addMails, poolRows } = await import('../lib/renew.js')
+  const tmp = mkdtempSync(join(tmpdir(), 'wb-pool-ck-'))
+  try {
+    mkdirSync(join(tmp, 'src'), { recursive: true })
+    writeFileSync(join(tmp, 'src', 'main.py'), '# stub\n')
+    const cookie = JSON.stringify([
+      { domain: '.google.com', name: 'SID', value: 'a|s.TR' },
+      { domain: '.google.com', name: 'HSID', value: 'b|s.youtube:g.a000' },
+    ]).replace(/"/g, '&quot;')
+    const line = `ck@gmail.com|pw|2FA|${cookie}|https://api999api.com/fast-login/?uid=ck1`
+    const cfg = { farmerDir: tmp }
+    const r = addMails(cfg, line)
+    ok(r.ok && r.added === 1, 'addMails nhận dòng cookie seller (HTML-escape + | trong value)')
+    const rows = poolRows(cfg).rows
+    ok(rows.length === 1 && rows[0].hasCookie && rows[0].hasLink && rows[0].display === 'ck@gmail.com',
+      'poolRows thấy cookie + link')
+    const raw = readFileSync(join(tmp, 'data', 'gmail_pool.txt'), 'utf8').trim()
+    const cols = raw.split('|')
+    ok(cols.length === 5, 'pool line giữ đúng 5 trường (cookie base64)')
+    const decoded = JSON.parse(Buffer.from(cols[3], 'base64').toString('utf8'))
+    ok(decoded.length === 2 && decoded[0].value === 'a|s.TR', 'cookie round-trip base64 nguyên vẹn')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 }
 
 console.log(`\n${pass} pass, ${fail} fail`)

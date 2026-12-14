@@ -161,10 +161,142 @@ async def cmd_screen(args, cfg, log) -> int:
     return 0 if good else 2
 
 
+class LoginCallbackWatcher:
+    """Theo dõi các request bind state CLI của WorkBuddy.
+
+    Có 2 đường bind state:
+      - ``POST /console/login/enterprise?state=...`` — trang /login hoặc /login/select
+        tự chọn account đang đăng nhập (SelectAccount) rồi bind state.
+      - ``GET /console/auth/login?platform=...&state=...`` — trang /login/started gọi.
+        Nếu trả 200 + code 0 là đã bind; nếu trả 3xx về /login?... thì phải mở đúng
+        Location đó để trang login chạy SelectAccount -> enterprise.
+    """
+
+    def __init__(self, page):
+        self.page = page
+        self.enterprise: Optional[dict] = None
+        self.auth_login: Optional[dict] = None
+        try:
+            page.on("response", self._on_response)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def enterprise_ok(self) -> bool:
+        return bool(self.enterprise and self.enterprise.get("ok"))
+
+    @property
+    def auth_login_ok(self) -> bool:
+        """True khi request bind state (/console/auth/login) đã chạy xong.
+
+        Server trả 200 + code 0 (bình thường) hoặc 302 về /login?...&state=...
+        (đã bind state rồi mới redirect UI). Cả hai đều là hoàn tất.
+        """
+        al = self.auth_login
+        if not al:
+            return False
+        if al.get("ok"):
+            return True
+        status = int(al.get("status") or 0)
+        loc = str(al.get("location") or "")
+        return 300 <= status < 400 and "/login" in loc and "state=" in loc
+
+    @property
+    def auth_login_failed(self) -> bool:
+        al = self.auth_login
+        if not al:
+            return False
+        if self.auth_login_ok:
+            return False
+        status = int(al.get("status") or 0)
+        loc = str(al.get("location") or "")
+        if 300 <= status < 400 and not ("/login" in loc and "state=" in loc):
+            return False  # redirect lạ -> để vòng lặp mở Location đó
+        return True
+
+    @property
+    def auth_login_redirect(self) -> str:
+        al = self.auth_login
+        if not al:
+            return ""
+        status = int(al.get("status") or 0)
+        loc = str(al.get("location") or "")
+        if 300 <= status < 400 and loc and not ("/login" in loc and "state=" in loc):
+            return loc
+        return ""
+
+    def reset(self) -> None:
+        self.enterprise = None
+        self.auth_login = None
+
+    def _on_response(self, resp) -> None:
+        try:
+            url = resp.url or ""
+        except Exception:  # noqa: BLE001
+            return
+        kind = ""
+        if "/console/login/enterprise" in url:
+            kind = "enterprise"
+        elif "/console/auth/login" in url:
+            kind = "auth_login"
+        if not kind:
+            return
+        try:
+            asyncio.get_running_loop().create_task(self._capture(resp, kind))
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _capture(self, resp, kind: str) -> None:
+        info = {"url": "", "status": 0, "ok": False, "detail": "", "location": ""}
+        try:
+            info["url"] = resp.url
+            info["status"] = int(resp.status)
+            info["location"] = resp.headers.get("location", "") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        if 300 <= info["status"] < 400:
+            info["detail"] = f"HTTP {info['status']} -> {info['location'][:120]}"
+        else:
+            body = ""
+            try:
+                body = await resp.text()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                data = json.loads(body or "{}")
+                code = data.get("code") if isinstance(data, dict) else None
+                if info["status"] == 200 and (not isinstance(code, int) or code == 0):
+                    info["ok"] = True
+                else:
+                    msg = data.get("msg") if isinstance(data, dict) else ""
+                    info["detail"] = f"HTTP {info['status']} code={code} msg={msg or ''}".strip()
+            except Exception:  # noqa: BLE001
+                info["ok"] = info["status"] == 200
+                if not info["ok"]:
+                    info["detail"] = f"HTTP {info['status']}"
+        if kind == "enterprise":
+            if self.enterprise is None or info["ok"]:
+                self.enterprise = info
+        else:
+            if self.auth_login is None or info["ok"]:
+                self.auth_login = info
+
+
+def _abs_url(base: str, target: str) -> str:
+    if target.startswith(("http://", "https://")):
+        return target
+    try:
+        from urllib.parse import urljoin
+        return urljoin(base, target)
+    except Exception:  # noqa: BLE001
+        return target
+
+
 async def cmd_login_url(args, cfg, log) -> int:
-    """Mở URL đăng nhập do hub sinh ra, hoàn tất Google login, chờ hub nhận account."""
+    """Mở URL đăng nhập do hub sinh ra, hoàn tất Google login + bind state vào account."""
     from . import browser as browser_mod, google_auth
     from .fingerprint import profile_for
+    from .workbuddy import WorkBuddy, frame_visible
 
     accounts = store_mod.load_accounts(pathlib.Path(cfg["_root"]) / args.accounts)
     targets = [a for a in accounts if a.login_url]
@@ -181,8 +313,10 @@ async def cmd_login_url(args, cfg, log) -> int:
     import hashlib
     ph = hashlib.sha1(store_mod.norm_email(acc.email).encode()).hexdigest()[:16]
     prof = pathlib.Path(cfg["_root"]) / cfg["run"].get("profiles_dir", "profiles") / ph
-    ctx = await browser_mod.launch_context(cfg, prof, profile_for(acc.email), proxy, headless=True)
+    headless = False if getattr(args, "headful", False) else (True if getattr(args, "headless", False) else None)
+    ctx = await browser_mod.launch_context(cfg, prof, profile_for(acc.email), proxy, headless=headless)
     page = await browser_mod.first_page(ctx)
+    watcher = LoginCallbackWatcher(page)
     rc = 1
     try:
         for _ in range(3):
@@ -190,49 +324,119 @@ async def cmd_login_url(args, cfg, log) -> int:
                 await page.goto(url, wait_until="commit", timeout=120000)
                 break
             except Exception:  # noqa: BLE001
-                await asyncio.sleep(3)
+                await asyncio.sleep(1)
 
-        # trang /login của hub hiển thị Keycloak trong iframe -> bấm Google như flow thường
-        from .workbuddy import WorkBuddy
         wb = WorkBuddy(cfg, page, log)
-        await asyncio.sleep(5)
-        kc = await wb.wait_keycloak(90)
-        clicked = False
-        if kc is not None:
-            log.info("[login-url] bấm Sign up with Google")
-            clicked = await wb.start_google_signup(kc)
-        if not clicked:
-            # frame có thể đã bị detach sau redirect /login -> /login/ : lấy lại frame mới
-            kc2 = await wb.wait_keycloak(30)
-            if kc2 is not None:
-                log.info("[login-url] thử lại với frame mới")
-                clicked = await wb.start_google_signup(kc2)
-        if not clicked:
-            log.warning("[login-url] không bấm được nút Google")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 300
+        google_failed = False
+        google_attempts = 0
+        last_click = (0.0, "")
 
-        for _ in range(40):
-            if "accounts.google.com" in (page.url or ""):
-                break
-            await asyncio.sleep(1)
+        while loop.time() < deadline:
+            cur = page.url or ""
 
-        if "accounts.google.com" in (page.url or ""):
-            log.info("[login-url] đăng nhập Google")
-            await google_auth.login(page, acc.email, acc.password, acc.totp_secret, log=log,
-                                    timeout_ms=300000,
-                                    captcha_key=(cfg.get("captcha", {}).get("api_key") or ""))
-
-        deadline = asyncio.get_running_loop().time() + 180
-        while asyncio.get_running_loop().time() < deadline:
-            u = page.url or ""
-            ok_url = "workbuddy.ai" in u and "accounts.google.com" not in u and (
-                "/login/started" in u or "/login" not in u)
-            if ok_url:
-                log.info(f"[login-url] xong: {u[:110]}")
+            if watcher.auth_login_ok:
+                st = int((watcher.auth_login or {}).get("status") or 0)
+                log.info(f"[login-url] /console/auth/login xong (HTTP {st}) -> state đã gắn account")
                 rc = 0
                 break
-            await asyncio.sleep(2)
+            if watcher.auth_login_failed:
+                al = watcher.auth_login or {}
+                log.warning(f"[login-url] /console/auth/login thất bại: {al.get('detail') or al}")
+                break
+
+            redirect = watcher.auth_login_redirect
+            if redirect:
+                target = _abs_url(cur, redirect)
+                watcher.reset()
+                log.info(f"[login-url] /console/auth/login -> mở {target[:110]}")
+                try:
+                    await page.goto(target, wait_until="commit", timeout=60000)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(f"[login-url] mở redirect lỗi: {type(exc).__name__}")
+                    break
+                continue
+
+            if "first-broker-login" in cur:
+                log.warning(f"[login-url] bị chặn first-broker-login, url={cur[:110]}")
+                break
+
+            if "accounts.google.com" in cur:
+                if not google_failed and google_attempts < 2:
+                    google_attempts += 1
+                    log.info("[login-url] đăng nhập Google")
+                    auth_email = "" if store_mod.is_synthetic_email(acc.email) else acc.email
+                    try:
+                        await google_auth.login(
+                            page, auth_email, acc.password, acc.totp_secret, log=log,
+                            timeout_ms=300000,
+                            captcha_key=(cfg.get("captcha", {}).get("api_key") or ""),
+                            captcha_provider=cfg.get("captcha", {}).get("provider", "capsolver"),
+                        )
+                    except (
+                        google_auth.GoogleBlocked,
+                        google_auth.GoogleCaptcha,
+                        google_auth.GoogleChallenge,
+                        google_auth.GoogleAuthFailed,
+                    ) as exc:
+                        log.warning(f"[login-url] Google login thất bại: {exc}")
+                        google_failed = True
+                if google_failed:
+                    break
+                await asyncio.sleep(0.2)
+                continue
+
+            if "/login/started" in cur:
+                # trang SPA đang gọi /console/validate/refresh-token -> /console/auth/login
+                await asyncio.sleep(0.15)
+                continue
+
+            if "openid-connect/auth" in cur or "/login-actions/" in cur or "/auth/realms/" in cur:
+                await asyncio.sleep(0.2)
+                continue
+
+            if "workbuddy.ai" in cur and "/login" in cur:
+                if await wb.detect_risk_block():
+                    log.warning(f"[login-url] bị chặn risk, url={cur[:110]}")
+                    break
+                kc = None
+                for fr in page.frames:
+                    try:
+                        if fr.is_detached():
+                            continue
+                        fu = fr.url or ""
+                        if "openid-connect/auth" in fu and "login-actions" not in fu:
+                            if await frame_visible(fr):
+                                kc = fr
+                                break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if kc is not None:
+                    now = loop.time()
+                    if last_click[1] != cur or now - last_click[0] > 8:
+                        last_click = (now, cur)
+                        log.info("[login-url] bấm Sign up with Google")
+                        await wb.start_google_signup(kc)
+                await asyncio.sleep(0.2)
+                continue
+
+            if "workbuddy.ai" in cur and "/login" not in cur:
+                # không còn ở trang login: chờ ngắn xem watcher có bắt được bind không
+                wait_until = loop.time() + 2.0
+                while loop.time() < wait_until and not watcher.auth_login_ok:
+                    await asyncio.sleep(0.1)
+                if watcher.auth_login_ok:
+                    rc = 0
+                    log.info(f"[login-url] xong: {cur[:110]}")
+                else:
+                    log.warning(f"[login-url] tới {cur[:90]} nhưng không thấy /console/auth/login bind state")
+                break
+
+            await asyncio.sleep(0.2)
+
         if rc != 0:
-            log.warning(f"[login-url] chưa thấy callback, url={page.url[:110]}")
+            log.warning(f"[login-url] chưa hoàn tất, url={(page.url or '')[:110]}")
     finally:
         try:
             await ctx.close()
@@ -247,14 +451,13 @@ async def cmd_buy_mail(args, cfg, log) -> int:
     pool_path = pathlib.Path(cfg["_root"]) / "data" / "gmail_pool.txt"
     try:
         if args.info:
-            info = mailbuy.product_info(args.product)
-            bal = mailbuy.balance()
-            print(f"sản phẩm {info.get('id')}: {info.get('name')}")
-            print(f"giá {info.get('price')}đ | tồn {info.get('amount')} | min {info.get('min')} max {info.get('max')}")
-            print(f"số dư: {bal:.0f}đ")
+            info = mailbuy.app_info(args.product)
+            print(f"linked app {info.get('id')}: {info.get('name')}")
+            print(f"giá {info.get('price'):.0f}đ/acc | tồn {info.get('available')} | status {info.get('status')}")
             return 0
         res = mailbuy.buy_to_pool(pool_path, args.product, args.amount, log=log.info)
-        log.info(f"[buy-mail] xong: đơn {res['trans_id']}, thêm {res['added']} acc vào {pool_path}")
+        log.info(f"[buy-mail] xong: thuê {res['quantity']} acc ({res.get('linked_app')}), "
+                 f"tốn {res['cost']:.0f}đ, còn {res['balance']:.0f}đ, thêm {res['added']} vào {pool_path}")
         return 0
     except mailbuy.MailBuyError as exc:
         log.warning(f"[buy-mail] {exc}")
@@ -404,14 +607,17 @@ def main(argv=None) -> int:
     ic.add_argument("--email", required=True)
     ic.add_argument("--file", required=True)
 
-    bm_ = sub.add_parser("buy-mail", help="mua mail tự động từ gmailvip (product 4165)")
-    bm_.add_argument("--product", default="4165")
+    bm_ = sub.add_parser("buy-mail", help="thuê Gmail qua api999api.com/gmail_v3 (theo linked app)")
+    bm_.add_argument("--product", "--app", dest="product", default="466",
+                     help="linked_app_id hoặc linked_app_name của api999api (mặc định 466 = workbuddy.ai)")
     bm_.add_argument("--amount", type=int, default=1)
-    bm_.add_argument("--info", action="store_true", help="chỉ xem giá/số dư, không mua")
+    bm_.add_argument("--info", action="store_true", help="chỉ xem giá/tồn, không thuê")
 
     lu = sub.add_parser("login-url", help="mở URL login của hub rồi hoàn tất Google login")
     lu.add_argument("--accounts", default="data/accounts_auto.txt")
     lu.add_argument("--email", default="")
+    lu.add_argument("--headless", action="store_true")
+    lu.add_argument("--headful", action="store_true")
 
     sc = sub.add_parser("screen", help="lọc acc: acc có bị Google chặn không (không tạo account)")
     sc.add_argument("--accounts", default="data/accounts.txt")

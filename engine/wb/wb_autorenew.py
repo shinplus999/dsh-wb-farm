@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -53,7 +56,7 @@ DEFAULTS = {
     "signup_timeout_s": 900,
     "max_attempts": 3,
     "login_timeout_s": 300,
-    "poll_interval_s": 5,
+    "poll_interval_s": 1,
 }
 
 
@@ -204,16 +207,17 @@ def farmer_command(cfg: dict, login_url: str, email: str, password: str, totp: s
             "--email", email]
 
 
-def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str = "") -> tuple[bool, str]:
+def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str = "", link: str = "") -> tuple[bool, str]:
     """Bước 1: tạo account qua LINK REF + active bằng chat model Max.
 
     Dùng chính lệnh `run` của tool farm (đã có ref link trong config.yaml).
     """
     acc_file = os.path.join(cfg["farmer_dir"], cfg.get("farmer_signup_accounts") or "data/accounts_auto.txt")
-    write_account_file(acc_file, email, password, totp)
+    write_account_file(acc_file, email, password, totp, link)
 
-    # Có cookie đăng nhập Google -> nạp vào profile trước, để bước login không
-    # bị challenge (đây là lý do FAIL_GOOGLE_CHALLENGE với mail không 2FA).
+    # Cookie đầy đủ SID mạnh hơn fast-login link: link chỉ set OSID/ACCOUNT_CHOOSER
+    # (Google từ chối OAuth), còn cookie đầy đủ có SID/HSID/SSID.
+    # Nạp cookie trước; runner tự bỏ qua link nếu profile đã có SID.
     if cookie_b64:
         try:
             import base64
@@ -246,9 +250,35 @@ def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str 
     print("[renew] bước 1: ref signup + chat Max ...")
     proc = _run_stream(cmd, cfg["farmer_dir"], int(cfg.get("signup_timeout_s") or 420))
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    tail = "\n".join(out.splitlines()[-8:])
+    lines = out.splitlines()
+    tail_lines = lines[-12:]
+    fail_code = extract_failure_status(out)
+    if fail_code and not extract_failure_status("\n".join(tail_lines)):
+        for ln in reversed(lines):
+            if fail_code in ln:
+                tail_lines.insert(0, ln)
+                break
+    tail = "\n".join(tail_lines)
     ok = proc.returncode == 0 and "OK_ACTIVATED" in out
     return ok, tail
+
+
+PERMANENT_POOL_FAILURES = (
+    "FAIL_GOOGLE_AUTH",
+    "FAIL_GOOGLE_BLOCKED",
+    "FAIL_GOOGLE_CHALLENGE",
+    "FAIL_GOOGLE_CAPTCHA",
+    "FAIL_NEED_PASSWORD",
+    "FAIL_RISK_RESTRICTED",
+    "FAIL_LINK_DEAD",
+)
+
+
+def extract_failure_status(text: str) -> str:
+    for code in PERMANENT_POOL_FAILURES:
+        if code in (text or ""):
+            return code
+    return ""
 
 
 def _used_emails(cfg: dict) -> set[str]:
@@ -269,8 +299,45 @@ def _used_emails(cfg: dict) -> set[str]:
     return out
 
 
-def consume_pool_line(cfg: dict, email: str) -> None:
-    """Xoá dòng của gmail vừa đăng ký khỏi pool -> không bao giờ dùng lại.
+def _synthetic_fastlogin_email(url: str) -> str:
+    h = hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()[:12]
+    return f"fastlogin-{h}@fastlogin.local"
+
+
+def _parse_pool_line(raw: str) -> tuple[str, str, str, str, str] | None:
+    s = (raw or "").replace("\ufeff", "").strip()
+    if not s or s.startswith("#"):
+        return None
+    if s.lower().startswith(("http://", "https://")) and "|" not in s:
+        return _synthetic_fastlogin_email(s), "", "", "", s
+    parts = [p.strip() for p in s.split("|")]
+    while len(parts) < 5:
+        parts.append("")
+    email, pw, totp, cookie_b64, link = parts[:5]
+    # Dán kiểu "acc|link" (api999 history) -> field 2 là link chứ không phải password
+    if not link and pw.lower().startswith(("http://", "https://")):
+        link, pw = pw, ""
+    if cookie_b64.lower().startswith(("http://", "https://")) and not link:
+        link, cookie_b64 = cookie_b64, ""
+    if not email and link:
+        email = _synthetic_fastlogin_email(link)
+    return email, pw, totp, cookie_b64, link
+
+
+def _matches_pool_entry(raw: str, want_email: str, want_link: str = "") -> bool:
+    parsed = _parse_pool_line(raw)
+    if not parsed:
+        return False
+    email, _pw, _totp, _ck, link = parsed
+    if want_email and email.lower() == want_email:
+        return True
+    if want_link and link and link.lower() == want_link:
+        return True
+    return False
+
+
+def consume_pool_line(cfg: dict, email: str, link: str = "") -> None:
+    """Xoá dòng của gmail/link vừa đăng ký khỏi pool -> không bao giờ dùng lại.
 
     Trước đây pool giữ nguyên, nên acc đã xoá lại được đăng ký lại từ đúng gmail
     đó và hiện ra như "acc sống lại".
@@ -279,52 +346,83 @@ def consume_pool_line(cfg: dict, email: str) -> None:
     if not os.path.exists(path):
         return
     keep: list[str] = []
+    want = email.strip().lower()
+    want_link = link.strip().lower()
     with open(path, encoding="utf-8-sig") as fh:
         for line in fh:
             s = line.rstrip("\r\n")
-            first = s.replace("\ufeff", "").strip().split("|")[0].strip().lower()
-            if first and first == email.strip().lower():
+            if _matches_pool_entry(s, want, want_link):
                 continue
             keep.append(s)
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(keep) + "\n")
+        fh.write("\n".join(keep) + ("\n" if keep else ""))
 
 
-def next_account(cfg: dict, skip: set[str] | None = None) -> tuple[str, str, str, str]:
+def quarantine_pool_line(cfg: dict, email: str, reason: str, detail: str = "", link: str = "") -> bool:
+    """Chuyển dòng Gmail/link lỗi vĩnh viễn từ gmail_pool.txt sang data/gmail_pool_failed.txt."""
+    path = os.path.join(cfg["farmer_dir"], "data", "gmail_pool.txt")
+    want = email.strip().lower()
+    want_link = link.strip().lower()
+    removed_line = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            for line in fh:
+                s = line.rstrip("\r\n")
+                if _matches_pool_entry(s, want, want_link):
+                    removed_line = s.replace("\ufeff", "").strip()
+                    break
+    consume_pool_line(cfg, email, link)
+    failed_path = os.path.join(cfg["farmer_dir"], "data", "gmail_pool_failed.txt")
+    os.makedirs(os.path.dirname(failed_path), exist_ok=True)
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    note = (detail or "").replace("\r", " ").replace("\n", " ").strip()[:200]
+    entry = removed_line or link.strip() or email.strip()
+    with open(failed_path, "a", encoding="utf-8") as fh:
+        fh.write(f"{entry} | {reason} | {ts}" + (f" | {note}" if note else "") + "\n")
+    return bool(removed_line)
+
+
+def next_account(cfg: dict, skip: set[str] | None = None) -> tuple[str, str, str, str, str]:
     """Lấy account kế tiếp từ pool gmail của tool farm, bỏ qua acc đã dùng.
 
-    File ``data/gmail_pool.txt`` mỗi dòng: email|password|totp
-    Pool rỗng -> tự mua thêm bằng API Gmailvip (product 4165).
+    File ``data/gmail_pool.txt`` mỗi dòng: email|password|totp[|cookie_b64|fast_login_link]
+    hoặc chỉ 1 dòng URL fast-login. Pool rỗng -> tự thuê thêm qua api999api (gmail_v3).
     """
     skip = {s.strip().lower() for s in (skip or set())}
     skip |= _used_emails(cfg)
     pool_file = os.path.join(cfg["farmer_dir"], "data", "gmail_pool.txt")
+    skipped: list[tuple[str, str]] = []
 
-    def _pick() -> tuple[str, str, str, str] | None:
+    def _pick() -> tuple[str, str, str, str, str] | None:
         if not os.path.exists(pool_file):
             return None
         with open(pool_file, encoding="utf-8-sig") as fh:
             for line in fh:
-                s = line.replace("\ufeff", "").strip()
-                if not s or s.startswith("#"):
+                parsed = _parse_pool_line(line)
+                if not parsed:
                     continue
-                parts = [p.strip() for p in s.split("|")]
-                while len(parts) < 3:
-                    parts.append("")
-                if parts[0].lower() in skip:
+                email, pw, totp, cookie_b64, link = parsed
+                if email.lower() in skip or (link and link.lower() in skip):
+                    skipped.append((email, link))
                     continue
-                cookie = parts[3] if len(parts) > 3 else ""
-                return parts[0], parts[1], parts[2], cookie
+                return email, pw, totp, cookie_b64, link
         return None
 
     got = _pick()
     if got:
         return got
+    if skipped:
+        # Có link trong pool nhưng bị bỏ qua (email/link đã dùng trước đó hoặc đã có
+        # trong hub) -> KHÔNG tự mua thêm acc: báo lỗi rõ để khỏi tốn tiền.
+        names = ", ".join((e or l)[:40] for e, l in skipped[:3])
+        raise RuntimeError(
+            f"pool có {len(skipped)} dòng nhưng đều bị bỏ qua (đã dùng / đã có trong hub): "
+            f"{names} -> không tự mua thêm. Xoá dòng đó khỏi pool hoặc thêm link mới.")
 
-    # pool cạn -> mua thêm
-    print("[renew] pool gmail cạn, mua thêm qua Gmailvip...")
+    # pool cạn -> thuê thêm qua api999api (gmail_v3)
+    print("[renew] pool gmail cạn, thuê thêm qua api999api (gmail_v3)...")
     cmd = [cfg["farmer_python"], "-m", "src.main", "buy-mail",
-           "--product", str(cfg.get("mail_product") or 4165),
+           "--product", str(cfg.get("mail_product") or 466),
            "--amount", str(int(cfg.get("mail_amount") or 1))]
     proc = _run(cmd, cfg["farmer_dir"], 180)
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()
@@ -335,36 +433,109 @@ def next_account(cfg: dict, skip: set[str] | None = None) -> tuple[str, str, str
     raise RuntimeError(f"không mua được mail (rc={proc.returncode})")
 
 
-def _run_stream(cmd: list[str], cwd: str, timeout: int) -> subprocess.CompletedProcess:
-    """Chạy subprocess và CHUYỂN TIẾP từng dòng ra ngoài.
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is None and sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
 
-    Trước đây bước 1 gom toàn bộ output của farmer rồi mới in -> panel im lặng
-    vài phút, nhìn như treo. Giờ mỗi dòng farmer in ra là panel thấy ngay.
+
+def _run_stream(cmd: list[str], cwd: str, timeout: int) -> subprocess.CompletedProcess:
+    """Chạy subprocess và CHUYỂN TIẾP từng dòng ra ngoài (non-blocking timeout).
+
+    Trước đây `for line in proc.stdout:` block vô hạn khi subprocess im lặng.
+    Dùng reader thread + Queue.get(timeout=0.5) để timeout luôn nổ đúng hạn và
+    dọn sạch cả process tree trên Windows.
     """
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
     )
-    lines: list[str] = []
-    started = time.time()
-    try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
-            print(line, end="", flush=True)
-            if time.time() - started > timeout:
-                proc.kill()
-                print("[renew] quá thời gian, đã dừng farmer", flush=True)
-                break
-        proc.wait(timeout=30)
-    except Exception as exc:  # noqa: BLE001
+    q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
         try:
-            proc.kill()
+            assert proc.stdout is not None
+            for line in iter(proc.stdout.readline, ""):
+                q.put(line)
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            q.put(None)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+
+    lines: list[str] = []
+    started = time.time()
+    timed_out = False
+    try:
+        while True:
+            if time.time() - started > timeout:
+                timed_out = True
+                _kill_process_tree(proc)
+                print("[renew] quá thời gian, đã dừng farmer", flush=True)
+                lines.append("[renew] quá thời gian, đã dừng farmer\n")
+                break
+            try:
+                item = q.get(timeout=0.5)
+            except queue.Empty:
+                if proc.poll() is not None and not reader_thread.is_alive():
+                    break
+                continue
+            if item is None:
+                break
+            lines.append(item)
+            print(item, end="", flush=True)
+
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                lines.append(item)
+                print(item, end="", flush=True)
+
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001
+        _kill_process_tree(proc)
         lines.append(f"[renew] lỗi chạy farmer: {type(exc).__name__}: {exc}\n")
-    return subprocess.CompletedProcess(cmd, proc.returncode or 0, "".join(lines), "")
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:  # noqa: BLE001
+            pass
+        reader_thread.join(timeout=2)
+
+    rc = proc.returncode
+    if timed_out:
+        # 124 = "timed out", giữ nguyên kể cả khi taskkill trả về mã khác 0/None.
+        # Trước đây nhánh này chỉ đổi khi rc là None/0, nên một lần timeout bị
+        # báo thành lỗi thường (rc=1) và không phân biệt được với farmer crash.
+        rc = 124
+    elif rc is None:
+        rc = 1
+    return subprocess.CompletedProcess(cmd, rc, "".join(lines), "")
 
 
 def _run(cmd: list[str], cwd: str, timeout: int) -> subprocess.CompletedProcess:
@@ -399,8 +570,8 @@ def renew(cfg: dict, password: str, dry: bool = False, force: bool = False) -> i
         print("[renew] thiếu mật khẩu panel (--panel-password / WB_PANEL_PASSWORD / autorenew.json)")
         return 2
 
-    email, gmail_pass, totp, cookie_b64 = next_account(cfg, skip={r["nickname"] for r in account_rows()})
-    print(f"[renew] dùng gmail: {email}")
+    email, gmail_pass, totp, cookie_b64, link = next_account(cfg, skip={r["nickname"] for r in account_rows()})
+    print(f"[renew] dùng {'fast-login link: ' + link if link and email.endswith('@fastlogin.local') else 'gmail: ' + email}")
     if dry:
         print("[renew] --dry: dừng trước khi gọi hub")
         return 0
@@ -416,10 +587,15 @@ def renew(cfg: dict, password: str, dry: bool = False, force: bool = False) -> i
             return 0
 
     # BƯỚC 1: tạo account qua link ref + active bằng chat Max (trên web)
-    ok_signup, signup_tail = ref_signup(cfg, email, gmail_pass, totp, cookie_b64)
+    ok_signup, signup_tail = ref_signup(cfg, email, gmail_pass, totp, cookie_b64, link)
     if ok_signup:
-        consume_pool_line(cfg, email)
+        consume_pool_line(cfg, email, link)
         print(f"[renew] đã bỏ {email} khỏi pool (không dùng lại)")
+    else:
+        fail_code = extract_failure_status(signup_tail)
+        if fail_code:
+            quarantine_pool_line(cfg, email, fail_code, signup_tail, link)
+            print(f"[renew] đã cách ly {email} khỏi pool -> data/gmail_pool_failed.txt ({fail_code})")
     print(f"[renew] ref signup {'OK' if ok_signup else 'FAIL'}:\n{signup_tail}")
     if not ok_signup:
         print("[renew] dừng: không tạo/active được account qua ref")
@@ -446,14 +622,27 @@ def renew(cfg: dict, password: str, dry: bool = False, force: bool = False) -> i
         return 4
 
     deadline = time.time() + float(cfg.get("login_timeout_s") or 300)
+    poll_s = min(float(cfg.get("poll_interval_s") or 1), 1.5)
+    last_msg = ""
     while time.time() < deadline:
         st, bd = _request(f"/accounts/login/poll?state={state}", token=token)
         if st == 200:
-            data = json.loads(bd)
+            try:
+                data = json.loads(bd)
+            except ValueError:
+                data = {}
             if data.get("ok") or data.get("account") or data.get("nickname"):
                 print(f"[renew] hub đã nhận account: {json.dumps(data, ensure_ascii=False)[:200]}")
                 return 0
-        time.sleep(float(cfg.get("poll_interval_s") or 5))
+            status = str(data.get("status") or "")
+            msg = str(data.get("message") or "")
+            if status in ("error", "expired", "unknown"):
+                print(f"[renew] hub poll lỗi: {json.dumps(data, ensure_ascii=False)[:200]}")
+                return 5
+            if msg and msg != last_msg:
+                print(f"[renew] chờ hub nhận account... ({msg[:120]})")
+                last_msg = msg
+        time.sleep(poll_s)
     print("[renew] hết thời gian chờ hub nhận account")
     return 5
 

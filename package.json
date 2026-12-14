@@ -15,11 +15,16 @@
   },
   "files": [
     "lib",
-    "engine",
     "scripts",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "engine/farmer/src/*.py",
+    "engine/farmer/requirements.txt",
+    "engine/farmer/config.example.yaml",
+    "engine/wb/*.py",
+    "engine/wb/catalog",
+    "engine/python"
   ],
   "keywords": [
     "dsh",

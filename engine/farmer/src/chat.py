@@ -57,10 +57,8 @@ async def pick_model_max(page, log) -> tuple[bool, str]:
     except Exception:  # noqa: BLE001
         pass
     await trig.click(force=True)
-    await asyncio.sleep(2.5)
 
-    box = await page.evaluate(
-        """() => {
+    find_js = """() => {
           const els = [...document.querySelectorAll('div,li,button,span')].filter((e) => {
             const r = e.getBoundingClientRect();
             if (r.width < 20 || r.height < 10) return false;
@@ -72,7 +70,14 @@ async def pick_model_max(page, log) -> tuple[bool, str]:
           const r = e.getBoundingClientRect();
           return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: (e.innerText || '').trim() };
         }"""
-    )
+    loop = asyncio.get_running_loop()
+    box = None
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        box = await page.evaluate(find_js)
+        if box:
+            break
+        await asyncio.sleep(0.15)
     if not box:
         try:
             await page.keyboard.press("Escape")
@@ -81,11 +86,16 @@ async def pick_model_max(page, log) -> tuple[bool, str]:
         return False, "mở menu nhưng không thấy option Max"
 
     await page.mouse.click(box["x"], box["y"])
-    await asyncio.sleep(2.0)
-    try:
-        now = (await trig.inner_text()).strip()
-    except Exception:  # noqa: BLE001
-        now = ""
+    now = ""
+    deadline = loop.time() + 4.0
+    while loop.time() < deadline:
+        try:
+            now = (await trig.inner_text()).strip()
+        except Exception:  # noqa: BLE001
+            now = ""
+        if now.lower().startswith("max"):
+            break
+        await asyncio.sleep(0.15)
     log.info(f"[chat] model: {current} -> {now} (click '{box['text'][:20]}')")
     return now.lower().startswith("max"), f"model={now or box['text']}"
 
@@ -103,48 +113,102 @@ async def activate_with_chat(cfg: dict, page, log, message: Optional[str] = None
         model_ok, model_detail = await pick_model_max(page, log)
         if not model_ok:
             log.warning(f"[chat] {model_detail}")
-
-    before = await _body_len(page)
-    try:
-        await box.click()
         await asyncio.sleep(0.3)
-        await page.keyboard.type(msg, delay=45)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"không gõ được: {type(exc).__name__}"
-    await asyncio.sleep(0.8)
 
-    sent = await dom.click_any(page, SEND, timeout_ms=5000)
-    if not sent:
+    # 1) gõ message + xác nhận text đã vào composer (tránh gõ lạc chỗ sau khi đổi model)
+    typed = False
+    for _ in range(2):
         try:
-            await box.press("Enter")
+            await box.click()
+            await asyncio.sleep(0.1)
+            await page.keyboard.type(msg, delay=10)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"không gõ được: {type(exc).__name__}"
+        await asyncio.sleep(0.15)
+        try:
+            cur = (await box.inner_text()) or ""
         except Exception:  # noqa: BLE001
-            pass
+            cur = ""
+        if msg[:12].lower() in cur.lower():
+            typed = True
+            break
+    if not typed:
+        return False, "không gõ được vào ô chat"
+
+    async def _composer_empty() -> bool:
+        try:
+            cur = (await box.inner_text()) or ""
+        except Exception:  # noqa: BLE001
+            return False
+        return msg[:12].lower() not in cur.lower()
+
+    # 2) gửi + xác nhận composer đã xoá text (message đã đi)
+    sent = False
+    for attempt in range(3):
+        if attempt == 0:
+            await dom.click_any(page, SEND, timeout_ms=5000)
+        elif attempt == 1:
+            try:
+                await box.press("Enter")
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            await dom.click_any(page, SEND, timeout_ms=3000)
+        for _ in range(10):
+            await asyncio.sleep(0.2)
+            if await _composer_empty():
+                sent = True
+                break
+        if sent:
+            break
+    if not sent:
+        return False, "không gửi được message (composer vẫn còn text)"
     log.info(f"[chat] đã gửi: {msg[:60]}")
 
+    # 3) chờ phản hồi: body phải dài ra so với ngay sau khi gửi
+    #    (không so với trước khi gửi vì trang New task có thể dài hơn hội thoại)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + float(act.get("response_timeout_s", 150))
+    base_len = await _body_len(page)
     grew = False
+    done_fast = False
+    low_credit = False
     while loop.time() < deadline:
-        await asyncio.sleep(3)
+        await asyncio.sleep(0.4)
         if await dom.has_any_text(page, ["insufficient", "quota", "hết lượt", "not available"]):
             return False, "chat báo hết lượt/quota"
-        if await _body_len(page) > before + 30:
+        if await dom.has_any_text(page, ["credits used", "credit used", "credits đã dùng"]):
+            grew = True
+            break
+        # Model báo "Completed in Xs" là xong — kể cả khi nội dung rỗng (acc gần hết
+        # trial credit). Trước đây chỉ so độ dài body nên chờ oan hết 150s.
+        if await dom.has_any_text(page, ["completed in", "hoàn thành trong", "đã hoàn thành", "已完成"]):
+            grew = True
+            done_fast = True
+            low_credit = bool(await dom.has_any_text(
+                page, ["less than 5% of your trial credits", "trial credits left",
+                       "dưới 5%", "dùng thử còn"]))
+            break
+        if await _body_len(page) > base_len + 15:
             grew = True
             break
 
     if not grew:
         return False, "không thấy phản hồi từ model"
+    if done_fast:
+        extra = ", acc <5% trial credit" if low_credit else ""
+        return True, f"đã chat 1 câu ({model_detail}{extra})"
 
     stable, last = 0, await _body_len(page)
-    for _ in range(40):
-        await asyncio.sleep(3)
+    for _ in range(60):
+        await asyncio.sleep(0.5)
         cur = await _body_len(page)
         if cur == last:
             stable += 1
         else:
             stable = 0
         last = cur
-        if stable >= 2:
+        if stable >= 3:
             break
 
     return True, f"đã chat 1 câu ({model_detail})"

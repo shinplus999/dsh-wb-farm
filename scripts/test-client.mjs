@@ -19,6 +19,14 @@ globalThis.window = {
 
 // react giả: createElement trả về object mô tả cây
 const React = {
+  Component: class Component {
+    constructor(props) { this.props = props; this.state = {} }
+    setState(patch) {
+      const next = typeof patch === 'function' ? patch(this.state, this.props) : patch
+      if (next && typeof next === 'object') Object.assign(this.state, next)
+    }
+    forceUpdate() {}
+  },
   createElement: (type, props, ...children) => ({ type, props, children }),
   useState: (v) => [v, () => {}],
   useEffect: () => {},

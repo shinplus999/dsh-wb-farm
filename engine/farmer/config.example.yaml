@@ -24,11 +24,11 @@ browser:
   # ("Trình duyệt hoặc ứng dụng này có thể không an toàn") ngay cả khi không stealth.
   engine: "patchright"          # patchright | playwright
   stealth: false                # init script chống fingerprint; BẬT lại sẽ làm Google chặn
-  headless: true                # login/warm-up nên để false
+  headless: true                # chạy ẩn (không hiện cửa sổ); UA được thay bằng Chrome thường
   channel: "chrome"
   locale: "vi-VN"
   timezone: "Asia/Ho_Chi_Minh"
-  slow_mo_ms: 40
+  slow_mo_ms: 0
   block_heavy_assets: false
   block_hosts:
     - "googletagmanager.com"
@@ -51,7 +51,7 @@ browser:
 run:
   concurrency: 2
   max_attempts: 3
-  delay_between_accounts: [8, 25]
+  delay_between_accounts: [0, 1]
   screenshot_on_error: true
   output_dir: "out"
   profiles_dir: "profiles"
@@ -62,7 +62,7 @@ proxy:
   enabled: true
   file: "data/proxies.txt"
   strategy: "round_robin"
-  health_check_url: "https://ipinfo.io/json"
+  health_check_url: "https://ipwho.is/"
   require_country: "VN"
   health_check_before_run: true
   max_failures: 2

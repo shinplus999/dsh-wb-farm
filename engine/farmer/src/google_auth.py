@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Optional
+from urllib.parse import urlparse
 
 from playwright.async_api import Page
 
@@ -53,6 +55,12 @@ CONSENT_BUTTONS = [
     'button:has-text("Tiếp tục")',
     'button:has-text("Allow")',
     'button:has-text("Cho phép")',
+    'button:has-text("I understand")',
+    'button:has-text("Tôi hiểu")',
+    'button:has-text("Accept")',
+    'button:has-text("Chấp nhận")',
+    'input[type="submit"][value*="understand" i]',
+    'input[type="submit"][value*="hiểu" i]',
     'div[role="button"]:has-text("Continue")',
     'div[role="button"]:has-text("Tiếp tục")',
     'span:has-text("Continue")',
@@ -72,6 +80,25 @@ CHALLENGE_MARKERS = [
     "confirm your recovery",
     "unusual activity",
     "hoạt động bất thường",
+]
+WRONG_TOTP_MARKERS = [
+    "wrong code",
+    "sai mã",
+    "invalid code",
+    "mã không hợp lệ",
+    "that code didn't work",
+    "code has expired",
+    "mã đã hết hạn",
+]
+WRONG_CRED_MARKERS = [
+    "wrong password",
+    "sai mật khẩu",
+    "couldn't find your google account",
+    "không tìm thấy tài khoản google",
+    "that password is incorrect",
+    "mật khẩu không đúng",
+    "enter a valid email",
+    "nhập một email hợp lệ",
 ]
 
 IMAGE_CAPTCHA_MARKERS = [
@@ -126,6 +153,10 @@ class GoogleAuthFailed(RuntimeError):
     pass
 
 
+class GoogleInvalidCreds(GoogleAuthFailed):
+    """Email, mật khẩu hoặc mã TOTP bị Google từ chối vĩnh viễn."""
+
+
 async def on_google(page: Page) -> bool:
     return "accounts.google.com" in (page.url or "")
 
@@ -134,12 +165,16 @@ async def _quick(page: Page, selectors, timeout_ms: int = 2000):
     return await dom.first_visible(page, selectors, timeout_ms=timeout_ms)
 
 
-async def _saw_marker(page: Page, markers) -> Optional[str]:
-    txt = (await dom.body_text(page, 20000)).lower()
+def _marker_in(txt: str, markers) -> Optional[str]:
+    low = (txt or "").lower()
     for m in markers:
-        if m in txt:
+        if m in low:
             return m
     return None
+
+
+async def _saw_marker(page: Page, markers) -> Optional[str]:
+    return _marker_in(await dom.body_text(page, 20000), markers)
 
 
 async def login(
@@ -154,48 +189,141 @@ async def login(
 ) -> None:
     """Điền toàn bộ flow đăng nhập Google trên page đang mở."""
     say = log.info if log else (lambda *a, **k: None)
+    say(f"[google] bắt đầu login (url={(page.url or '')[:80]})")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_ms / 1000
 
     email_done = False
     pass_done = False
-    totp_done = False
+    totp_attempts = 0
+    totp_retry_ready = True
+    last_totp_window: Optional[int] = None
     captcha_tries = 0
     twofa_clicks = 0
+    chooser_attempts = 0
+    last_chooser_url = ""
+    consent_clicks = 0
+    last_consent_url = ""
     last_stage = ""
     stuck = 0
 
     while loop.time() < deadline:
         if not await on_google(page):
             # rời accounts.google.com = đã xong (hoặc popup tự đóng)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.15)
             if not await on_google(page):
                 say("[google] rời accounts.google.com -> hoàn tất")
                 return
 
-        blocked = await _saw_marker(page, BLOCK_MARKERS)
+        body_txt = await dom.body_text(page, 20000)
+        blocked = _marker_in(body_txt, BLOCK_MARKERS)
         if blocked:
             raise GoogleBlocked(blocked)
 
-        # 0a) account chooser (khi cookie đã có session) -> chọn đúng account
-        if "accountchooser" in (page.url or "") or await _quick(
-                page, ['div[role="link"][data-identifier]'], 800):
+        wrong_cred = _marker_in(body_txt, WRONG_CRED_MARKERS)
+        if wrong_cred:
+            raise GoogleInvalidCreds(f"Google từ chối thông tin đăng nhập: {wrong_cred}")
+
+        url_lower = (page.url or "").lower()
+        totp_loc = await _quick(page, TOTP_SELECTORS, 120) if totp_attempts < 2 else None
+        on_totp_challenge = "/challenge/totp" in url_lower or (
+            totp_attempts > 0 and totp_loc is not None
+        )
+        wrong_totp = _marker_in(body_txt, WRONG_TOTP_MARKERS)
+        if not wrong_totp and on_totp_challenge and totp_attempts > 0:
+            wrong_totp = _marker_in(body_txt, ("try again", "hãy thử lại"))
+        if wrong_totp and (on_totp_challenge or totp_attempts > 0):
+            if totp_attempts >= 2:
+                raise GoogleInvalidCreds(
+                    f"Google từ chối mã TOTP sau {totp_attempts} lần thử: {wrong_totp}"
+                )
+            if totp_attempts == 1 and not totp_retry_ready:
+                now = time.time()
+                cur_win = int(now) // 30
+                if last_totp_window is not None and cur_win <= last_totp_window:
+                    wait_s = min(
+                        max((last_totp_window + 1) * 30 - now + 0.5, 0.5),
+                        max(0.5, deadline - loop.time()),
+                    )
+                    say(f"[google] TOTP bị từ chối ({wrong_totp}), chờ cửa sổ 30s mới ({wait_s:.1f}s) để thử lại")
+                    await asyncio.sleep(wait_s)
+                totp_retry_ready = True
+                stuck = 0
+                continue
+
+        # 0a) account chooser (chỉ chạy khi thật sự ở màn chọn tài khoản, tránh bấm nhầm email badge ở màn consent/challenge)
+        is_chooser_url = (
+            "accountchooser" in url_lower
+            or "signinchooser" in url_lower
+            or "oauthchooseaccount" in url_lower
+        )
+        is_non_chooser = (not is_chooser_url) and (
+            "/challenge/" in url_lower
+            or "/oauth" in url_lower
+            or "consent" in url_lower
+            or "speedbump" in url_lower
+        )
+        url_path = urlparse(page.url or "").path.lower()
+        on_consent_like = (
+            "consent" in url_path
+            or "speedbump" in url_path
+            or url_path.startswith("/signin/oauth")
+            or "/oauth/" in url_path
+        )
+        if chooser_attempts < 3 and (
+            is_chooser_url
+            or (
+                not is_non_chooser
+                and await _quick(page, ['div[role="link"][data-identifier]', 'div[data-authuser]'], 150)
+            )
+        ):
             picked = False
-            if email:
+            target_email = (email or "").strip().lower()
+            if target_email:
+                exact_sels = [
+                    f'div[role="link"][data-identifier="{email}"]',
+                    f'div[role="link"][data-identifier="{target_email}"]',
+                ]
+                if is_chooser_url:
+                    exact_sels.extend([
+                        f'div[data-identifier="{email}"]',
+                        f'div[data-email="{email}"]',
+                        f'div[data-identifier="{target_email}"]',
+                        f'div[data-email="{target_email}"]',
+                    ])
+                # Chờ tile của đúng email hiện ra (trang accountchooser render bất đồng bộ;
+                # trước đây count()/is_visible() chạy 1 lần lúc DOM chưa xong -> trượt tile
+                # rồi bấm nhầm "Use another account" -> Google đòi mật khẩu).
                 try:
-                    loc = page.locator(f'div[role="link"][data-identifier="{email}"]').first
-                    if await loc.count() and await loc.is_visible():
+                    loc = await dom.first_visible(page, exact_sels, timeout_ms=2500)
+                    if loc is not None:
                         say(f"[google] chooser -> chọn {email}")
                         await loc.click(timeout=8000)
                         picked = True
                 except Exception:  # noqa: BLE001
                     picked = False
+            if not picked and await dom.click_any(page, CHOOSER_OTHER, timeout_ms=2500):
+                say("[google] chooser -> dùng tài khoản khác")
+                picked = True
             if not picked:
-                for sel in ('div[role="link"][data-identifier]', 'div[data-email]',
-                            'div[data-authuser]'):
+                fallback_sels = ['div[role="link"][data-identifier]', 'div[data-authuser]']
+                if is_chooser_url:
+                    fallback_sels.append('div[data-email]')
+                for sel in fallback_sels:
                     try:
                         loc = page.locator(sel).first
                         if await loc.count() and await loc.is_visible():
+                            ident = ""
+                            try:
+                                ident = (
+                                    (await loc.get_attribute("data-identifier"))
+                                    or (await loc.get_attribute("data-email"))
+                                    or ""
+                                ).strip().lower()
+                            except Exception:  # noqa: BLE001
+                                ident = ""
+                            if target_email and ident and ident != target_email:
+                                continue
                             say(f"[google] chooser -> chọn tile đầu ({sel})")
                             await loc.click(timeout=8000)
                             picked = True
@@ -203,11 +331,21 @@ async def login(
                     except Exception:  # noqa: BLE001
                         continue
             if picked:
-                await asyncio.sleep(3)
+                if url_lower == last_chooser_url:
+                    chooser_attempts += 1
+                else:
+                    chooser_attempts = 1
+                    last_chooser_url = url_lower
+                # chờ trang điều hướng (tối đa 2s) để không bấm lặp tile khi đang chuyển trang
+                wait_until = loop.time() + 2.0
+                while loop.time() < wait_until and (page.url or "").lower() == url_lower:
+                    await asyncio.sleep(0.1)
+                if (page.url or "").lower() == url_lower:
+                    await asyncio.sleep(0.2)
                 continue
 
         # 0) captcha ảnh (thường xuất hiện ngay sau bước email hoặc mật khẩu)
-        img_captcha = await _saw_marker(page, IMAGE_CAPTCHA_MARKERS)
+        img_captcha = _marker_in(body_txt, IMAGE_CAPTCHA_MARKERS)
         if img_captcha:
             if captcha_key and captcha_tries < 2:
                 from .captcha import solve_image_captcha
@@ -222,119 +360,157 @@ async def login(
                     loc = await _quick(page, CAPTCHA_INPUT, 3000)
                     if loc is not None:
                         await loc.click()
-                        await loc.type(text, delay=90)
+                        await loc.fill("")
+                        await loc.type(text, delay=20)
                         if not await dom.click_any(page, CAPTCHA_NEXT, timeout_ms=6000):
                             await page.keyboard.press("Enter")
-                        await asyncio.sleep(3)
+                        await asyncio.sleep(0.8)
                         continue
             raise GoogleCaptcha(img_captcha)
 
-        # 1) account chooser
-        if not email_done and await _quick(page, CHOOSER_OTHER, 1200):
+        # 1) account chooser fallback (nếu nút "Use another account" hiện riêng)
+        if not email_done and not is_non_chooser and await _quick(page, CHOOSER_OTHER, 250):
             say("[google] account chooser -> dùng tài khoản khác")
             if await dom.click_any(page, CHOOSER_OTHER, timeout_ms=4000):
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(0.4)
                 continue
-            # thử chọn đúng account trong danh sách
             try:
                 loc = page.locator(f'div[data-identifier="{email}"]').first
                 if await loc.count() and await loc.is_visible():
                     await loc.click()
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(0.4)
                     continue
             except Exception:  # noqa: BLE001
                 pass
 
         # 2) email
-        if not email_done:
-            loc = await _quick(page, EMAIL_SELECTORS, 2500)
+        if not email_done and "/challenge/" not in url_lower and not on_consent_like:
+            loc = await _quick(page, EMAIL_SELECTORS, 600)
             if loc is not None:
                 say(f"[google] nhập email {email}")
                 await loc.click()
                 await loc.fill("")
-                await loc.type(email, delay=70)
-                await asyncio.sleep(0.4)
+                await loc.type(email, delay=15)
+                await asyncio.sleep(0.12)
                 if not await dom.click_any(page, EMAIL_NEXT, timeout_ms=6000):
                     try:
                         await page.keyboard.press("Enter")
                     except Exception:  # noqa: BLE001
                         pass
                 email_done = True
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(0.4)
                 continue
 
-        # 3) password
-        if email_done and not pass_done:
-            loc = await _quick(page, PASS_SELECTORS, 3000)
+        # 3) password (không phụ thuộc email_done để hỗ trợ vào thẳng /challenge/pwd)
+        if not pass_done and not on_consent_like:
+            loc = await _quick(page, PASS_SELECTORS, 500)
             if loc is not None:
                 if not password:
                     raise GoogleAuthFailed("Google đòi mật khẩu nhưng acc không có password "
                                            "(link/cookie chỉ cho phiên một phần)")
                 say("[google] nhập password")
                 await loc.click()
-                await loc.type(password, delay=70)
-                await asyncio.sleep(0.4)
+                await loc.fill("")
+                await loc.type(password, delay=15)
+                await asyncio.sleep(0.12)
                 if not await dom.click_any(page, PASS_NEXT, timeout_ms=6000):
                     try:
                         await page.keyboard.press("Enter")
                     except Exception:  # noqa: BLE001
                         pass
                 pass_done = True
-                await asyncio.sleep(3.0)
+                email_done = True
+                await asyncio.sleep(0.5)
                 continue
 
         # 4) 2FA: TOTP trực tiếp, hoặc "Thử cách khác" -> Ứng dụng xác thực
-        if pass_done and not totp_done:
-            loc = await _quick(page, TOTP_SELECTORS, 1500)
+        if totp_attempts < 2:
+            loc = totp_loc
             if loc is not None:
                 if not totp_secret:
                     raise GoogleChallenge("cần TOTP nhưng accounts.txt không có totp_secret")
-                import pyotp
-                code = pyotp.TOTP(totp_secret.replace(" ", "")).now()
-                say(f"[google] nhập TOTP {code}")
-                await loc.click()
-                await loc.type(code, delay=90)
-                if not await dom.click_any(page, TOTP_NEXT, timeout_ms=6000):
-                    await page.keyboard.press("Enter")
-                totp_done = True
-                await asyncio.sleep(3.0)
-                continue
+                if totp_retry_ready:
+                    import pyotp
+                    now = time.time()
+                    rem = 30 - (int(now) % 30)
+                    if rem < 3:
+                        wait_b = min(rem + 0.5, max(0.5, deadline - loop.time()))
+                        say(f"[google] TOTP gần cuối chu kỳ ({rem}s), chờ {wait_b:.1f}s lấy mã mới")
+                        await asyncio.sleep(wait_b)
+                        now = time.time()
+                    if last_totp_window is not None and int(now) // 30 <= last_totp_window:
+                        wait_n = min((last_totp_window + 1) * 30 - now + 0.5, max(0.5, deadline - loop.time()))
+                        say(f"[google] chờ cửa sổ TOTP mới ({wait_n:.1f}s)")
+                        await asyncio.sleep(wait_n)
+                        now = time.time()
+                    code = pyotp.TOTP(totp_secret.replace(" ", "")).at(int(now))
+                    totp_attempts += 1
+                    last_totp_window = int(now) // 30
+                    totp_retry_ready = False
+                    say(f"[google] nhập TOTP {code} (lần {totp_attempts}/2)")
+                    await loc.click()
+                    await loc.fill("")
+                    await loc.type(code, delay=20)
+                    if not await dom.click_any(page, TOTP_NEXT, timeout_ms=6000):
+                        await page.keyboard.press("Enter")
+                    await asyncio.sleep(0.5)
+                    continue
 
-            if totp_secret:
+            if totp_secret and (pass_done or "/challenge/" in url_lower) and totp_loc is None:
                 # a) trang "kiểm tra điện thoại" -> Thử cách khác
-                if await dom.click_any(page, TRY_ANOTHER, timeout_ms=1500):
+                if await dom.click_any(page, TRY_ANOTHER, timeout_ms=1200):
                     say("[google] 2FA: bấm 'Thử cách khác'")
                     twofa_clicks += 1
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(0.4)
                     continue
                 # b) danh sách phương thức -> chọn Ứng dụng xác thực
-                if await dom.click_any(page, AUTH_OPTION, timeout_ms=1500):
+                if await dom.click_any(page, AUTH_OPTION, timeout_ms=1200):
                     say("[google] 2FA: chọn 'Ứng dụng xác thực'")
                     twofa_clicks += 1
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(0.4)
                     continue
 
-        # 5) consent / oauth grant
-        if pass_done:
-            if await dom.click_any(page, CONSENT_BUTTONS, timeout_ms=1500):
+        # 5) consent / oauth grant / speedbump (bỏ qua nếu đang ở màn nhập TOTP)
+        if (pass_done or "oauth" in url_lower or "consent" in url_lower or "speedbump" in url_lower) and not on_totp_challenge:
+            if await dom.click_any(page, CONSENT_BUTTONS, timeout_ms=1200):
+                # Chống loop: Google consent URL đổi token mỗi lần render nên so theo path
+                consent_key = urlparse(page.url or "").path.lower()
+                if consent_key == last_consent_url:
+                    consent_clicks += 1
+                else:
+                    consent_clicks = 1
+                    last_consent_url = consent_key
                 say("[google] bấm consent")
-                await asyncio.sleep(2.0)
+                if consent_clicks > 6:
+                    raise GoogleAuthFailed(
+                        f"kẹt ở màn consent (bấm Continue {consent_clicks} lần không đi, url={(page.url or '')[:110]})")
+                # chờ trang điều hướng thật (tối đa 2s) thay vì bấm lại ngay
+                wait_until = loop.time() + 2.0
+                while loop.time() < wait_until and (page.url or "").lower() == url_lower:
+                    await asyncio.sleep(0.1)
                 continue
 
-        # 6) challenge: chỉ báo lỗi khi đã thử đổi phương thức 2FA mà không được
-        challenge = await _saw_marker(page, CHALLENGE_MARKERS)
-        if challenge and (not totp_secret or twofa_clicks >= 8):
-            raise GoogleChallenge(f"Google yêu cầu xác minh: {challenge}")
+        # 6) challenge: xử lý cả trường hợp không có totp_secret, kẹt 2FA hoặc TOTP đã thử hết lượt
+        challenge = _marker_in(body_txt, CHALLENGE_MARKERS)
+        if challenge:
+            if not totp_secret or twofa_clicks >= 8:
+                raise GoogleChallenge(f"Google yêu cầu xác minh: {challenge}")
+            if totp_attempts >= 2 and stuck >= 3:
+                raise GoogleInvalidCreds(
+                    f"Google từ chối mã TOTP hoặc kẹt xác minh sau {totp_attempts} lần thử: {challenge}"
+                )
+            if totp_loc is None and totp_attempts == 0 and stuck >= 5:
+                raise GoogleChallenge(f"Google yêu cầu xác minh: {challenge}")
 
-        stage = f"email={email_done} pass={pass_done} totp={totp_done} url={page.url}"
+        stage = f"email={email_done} pass={pass_done} totp={totp_attempts} url={page.url}"
         if stage == last_stage:
             stuck += 1
         else:
             stuck = 0
             last_stage = stage
-        if stuck >= 25:
+        if stuck >= 25 or (totp_attempts >= 2 and stuck >= 5):
             raise GoogleAuthFailed(f"kẹt ở bước: {stage}")
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.25)
 
     raise GoogleAuthFailed(f"timeout đăng nhập Google (url={page.url})")
 

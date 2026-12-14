@@ -25,6 +25,36 @@ RISK_BLOCK_MARKERS = [
     "security policy restrictions",
 ]
 
+AGREEMENT_MODAL_MARKERS = (
+    "service agreement and privacy terms",
+    "acceptable use policy",
+    "thỏa thuận dịch vụ",
+    "chính sách quyền riêng tư",
+    "服务协议",
+    "隐私政策",
+)
+
+AGREEMENT_DIALOG_CONFIRM_SELECTORS = (
+    '[role="dialog"] button:has-text("Confirm")',
+    '.ant-modal button:has-text("Confirm")',
+    '[role="dialog"] button:has-text("Agree")',
+    '.ant-modal button:has-text("Agree")',
+    '[role="dialog"] button:has-text("Xác nhận")',
+    '.ant-modal button:has-text("Xác nhận")',
+    '[role="dialog"] button:has-text("Đồng ý")',
+    '.ant-modal button:has-text("Đồng ý")',
+    '[role="dialog"] button:has-text("确认")',
+    '.ant-modal button:has-text("确认")',
+    '[role="dialog"] button:has-text("同意")',
+    '.ant-modal button:has-text("同意")',
+)
+
+AGREEMENT_FALLBACK_BUTTONS = (
+    'button:has-text("Confirm")',
+    'button:has-text("Xác nhận")',
+    'button:has-text("确认")',
+)
+
 
 def fake_identity(email: str) -> dict:
     rnd = random.Random(hash(email.strip().lower()) & 0xFFFFFFFF)
@@ -37,6 +67,24 @@ def fake_identity(email: str) -> dict:
         "handle": handle,
         "phone": f"09{rnd.randrange(10000000, 99999999)}",
     }
+
+
+async def frame_visible(fr) -> bool:
+    """Iframe Keycloak có hiển thị thật không.
+
+    Trang /login của WorkBuddy luôn render sẵn iframe Keycloak với opacity 0 khi
+    nó đang tự chọn account có sẵn (SelectAccount). Nếu không kiểm tra opacity,
+    tool sẽ bấm nhầm nút Google trong iframe ẩn và phá luồng auto-select.
+    """
+    try:
+        el = await fr.frame_element()
+        return bool(await el.evaluate(
+            "e => { const s = getComputedStyle(e);"
+            " return s.display !== 'none' && s.visibility !== 'hidden'"
+            " && parseFloat(s.opacity || '1') > 0.05; }"
+        ))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 class WorkBuddy:
@@ -133,6 +181,11 @@ class WorkBuddy:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while loop.time() < deadline:
+            # Profile đã đăng nhập sẵn: trang nhảy thẳng vào /app (không còn /login)
+            # -> không có iframe Keycloak, khỏi chờ đủ timeout_s.
+            cur = self.page.url or ""
+            if "workbuddy.ai" in cur and "/login" not in cur and "/invite" not in cur:
+                return None
             # ưu tiên phát hiện chặn: nếu Keycloak session cũ resume thẳng vào
             # first-broker-login thì không có form đăng nhập nào để bấm
             if await self.detect_risk_block():
@@ -142,8 +195,12 @@ class WorkBuddy:
                     continue
                 u = fr.url or ""
                 if "openid-connect/auth" in u and "login-actions" not in u:
+                    if not await frame_visible(fr):
+                        continue
+                    self.log.info("[wb] đã thấy iframe Keycloak")
                     return fr
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.2)
+        self.log.warning(f"[wb] quá {timeout_s}s chưa thấy iframe Keycloak (url={self.page.url[:90]})")
         return None
 
     async def detect_risk_block(self) -> bool:
@@ -152,43 +209,176 @@ class WorkBuddy:
         txt = (await dom.body_text(self.page, 20000)).lower()
         return any(m in txt for m in RISK_BLOCK_MARKERS)
 
+    @staticmethod
+    def _is_workbuddy_host(host: str) -> bool:
+        h = (host or "").lower().rstrip(".")
+        return h == "workbuddy.ai" or h.endswith(".workbuddy.ai")
+
+    def _is_app_return_url(self, url: str) -> bool:
+        if not url or "accounts.google.com" in url or "first-broker-login" in url:
+            return False
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if "openid-connect/auth" in url or "/login-actions/" in path:
+            return False
+        return_paths = (
+            "/app",
+            "/login/started",
+            "/login/select",
+            "/invite",
+            "/dashboard",
+            "/workspace",
+            "/onboarding",
+        )
+        if any(p in path for p in return_paths):
+            return True
+        if self._is_workbuddy_host(host) and not path.startswith("/login"):
+            return True
+        if self.base and self.base.rstrip("/") in url and not path.startswith("/login"):
+            return True
+        return False
+
+    def _is_early_auth_complete_url(self, url: str) -> bool:
+        if not url or "accounts.google.com" in url or "first-broker-login" in url:
+            return False
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if "openid-connect/auth" in url or "/login-actions/" in path:
+            return False
+        done_paths = (
+            "/app",
+            "/login/started",
+            "/login/select",
+            "/dashboard",
+            "/workspace",
+            "/onboarding",
+        )
+        if any(p in path for p in done_paths):
+            return True
+        if self._is_workbuddy_host(host) and not path.startswith("/login") and not path.startswith("/invite"):
+            return True
+        return False
+
     # ------------------------------------------------------- google signup entry
-    async def start_google_signup(self, kc: Frame) -> bool:
-        """Tick consent trong Keycloak rồi bấm Google. Keycloak sẽ đẩy top-level sang Google."""
+    async def _tick_consent_checkboxes(self, kc: Frame) -> None:
+        """Tick các checkbox đồng ý điều khoản trong iframe Keycloak (cả DOM event lẫn click thật)."""
         for sel in ("#agree-policy-account-service", "#agree-policy-account-privacy"):
             try:
-                await kc.evaluate(
-                    """(s) => { const el = document.querySelector(s);
-                         if (!el) return;
-                         el.checked = true;
-                         el.dispatchEvent(new Event('change', {bubbles: true}));
-                         el.dispatchEvent(new Event('input', {bubbles: true})); }""", sel)
+                loc = kc.locator(sel).first
+                if await loc.count() and await loc.is_visible() and not await loc.is_checked():
+                    await loc.check(force=True, timeout=5000)
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await asyncio.wait_for(
+                    kc.evaluate(
+                        """(s) => { const el = document.querySelector(s);
+                             if (!el) return;
+                             el.checked = true;
+                             el.dispatchEvent(new Event('change', {bubbles: true}));
+                             el.dispatchEvent(new Event('input', {bubbles: true})); }""", sel),
+                    timeout=5.0,
+                )
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _click_google_button(self, kc: Frame) -> bool:
+        """Tìm và bấm nút đăng nhập Google đang hiển thị trong iframe Keycloak."""
+        for sel in self._s("google_signup_button"):
+            try:
+                loc = kc.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    await loc.click(timeout=10000)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    async def confirm_agreement_modal(self, kc: Optional[Frame] = None) -> bool:
+        """Bấm Confirm nếu WorkBuddy bật popup 'Service Agreement and Privacy Terms'."""
+        scopes = [self.page]
+        if kc is not None:
+            try:
+                if not kc.is_detached():
+                    scopes.append(kc)
+            except Exception:  # noqa: BLE001
+                pass
+
+        for scope in scopes:
+            if scope is None:
+                continue
+            txt = (await dom.body_text(scope, 8000)).lower()
+            if not any(m in txt for m in AGREEMENT_MODAL_MARKERS):
+                continue
+            if await dom.click_any(scope, AGREEMENT_DIALOG_CONFIRM_SELECTORS, timeout_ms=250):
+                self.log.info("[wb] đã bấm Confirm trên modal Service Agreement")
+                return True
+            if any(
+                m in txt
+                for m in ("service agreement and privacy terms", "acceptable use policy", "thỏa thuận dịch vụ", "服务协议")
+            ):
+                if await dom.click_any(scope, AGREEMENT_FALLBACK_BUTTONS, timeout_ms=250):
+                    self.log.info("[wb] đã bấm Confirm trên modal Service Agreement")
+                    return True
+        return False
+
+    async def start_google_signup(self, kc: Frame) -> bool:
+        """Tick consent trong Keycloak rồi bấm Google. Keycloak sẽ đẩy top-level sang Google."""
+        if await self.detect_risk_block():
+            return False
+        await self._tick_consent_checkboxes(kc)
+        await self.confirm_agreement_modal(kc)
+
+        loop = asyncio.get_running_loop()
         clicked = False
         # chờ nút Google render xong trong iframe (Keycloak load chậm qua proxy)
-        for _ in range(40):
-            for sel in self._s("google_signup_button"):
-                try:
-                    loc = kc.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.click(timeout=10000)
-                        clicked = True
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
-            if clicked:
+        find_deadline = loop.time() + 40
+        while loop.time() < find_deadline:
+            cur_url = self.page.url or ""
+            if "accounts.google.com" in cur_url or self._is_early_auth_complete_url(cur_url):
+                return True
+            if "first-broker-login" in cur_url or await self.detect_risk_block():
+                return False
+            if kc.is_detached():
+                self.log.warning("[wb] iframe Keycloak bị detach trước khi bấm nút Google")
+                return False
+            await self.confirm_agreement_modal(kc)
+            if await self._click_google_button(kc):
+                clicked = True
+                self.log.info("[wb] đã bấm nút Google trong Keycloak")
                 break
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.25)
         if not clicked:
             self.log.warning("[wb] không bấm được nút Google trong Keycloak")
             return False
 
-        for _ in range(90):
-            if "accounts.google.com" in (self.page.url or ""):
+        redirect_deadline = loop.time() + 90
+        while loop.time() < redirect_deadline:
+            url = self.page.url or ""
+            if "accounts.google.com" in url:
                 return True
-            await asyncio.sleep(1)
+            if "first-broker-login" in url or await self.detect_risk_block():
+                self.log.warning(f"[wb] bị risk block khi chuyển Google, url={url[:90]}")
+                return False
+            if self._is_early_auth_complete_url(url):
+                self.log.info(f"[wb] đã chuyển thẳng về app, url={url[:90]}")
+                return True
+            if await self.confirm_agreement_modal(kc):
+                await asyncio.sleep(0.5)
+                post_url = self.page.url or ""
+                if "accounts.google.com" in post_url or self._is_early_auth_complete_url(post_url):
+                    return True
+                try:
+                    if not kc.is_detached():
+                        await self._tick_consent_checkboxes(kc)
+                        await self._click_google_button(kc)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            await asyncio.sleep(0.25)
         self.log.warning(f"[wb] không sang Google, url={self.page.url[:90]}")
         return False
 
@@ -197,14 +387,11 @@ class WorkBuddy:
         deadline = loop.time() + timeout_s
         while loop.time() < deadline:
             url = self.page.url or ""
-            if "first-broker-login" in url:
+            if "first-broker-login" in url or await self.detect_risk_block():
                 return False
-            if "accounts.google.com" not in url and (
-                "/login/select" in url or "/invite" in url or "/dashboard" in url
-                or (self.base and self.base in url)
-            ):
+            if self._is_app_return_url(url):
                 return True
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.3)
         return False
 
     # ------------------------------------------------------------- signup form
@@ -257,9 +444,9 @@ class WorkBuddy:
             await self._solve_captcha()
             if await dom.click_any(self.page, self._s("submit_button"), timeout_ms=4000):
                 filled = True
-                await asyncio.sleep(random.uniform(2.5, 4.5))
+                await asyncio.sleep(random.uniform(0.8, 1.5))
             else:
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(0.5)
             if await self.is_activated():
                 return True, "activated"
             if await self.detect_risk_block():
@@ -279,7 +466,7 @@ class WorkBuddy:
         if "invite code applied" in txt or "mã mời" in txt and "thành công" in txt:
             self.log.info("[wb] invite code đã áp dụng")
             if await dom.click_text(self.page, ["Back to Home", "Về trang chủ"], 5000):
-                await asyncio.sleep(4)
+                await asyncio.sleep(1.2)
             return True
         return False
 

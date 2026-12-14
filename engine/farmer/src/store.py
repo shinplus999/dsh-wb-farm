@@ -3,16 +3,28 @@ from __future__ import annotations
 import asyncio
 import csv
 import datetime as _dt
+import hashlib
 import pathlib
 from dataclasses import dataclass, field
 from typing import Optional
 
 FIELDS = ["ts", "email", "ref", "proxy", "status", "detail", "screenshot", "profile"]
+FASTLOGIN_DOMAIN = "@fastlogin.local"
 
 
 def norm_email(email: str) -> str:
     """Chuẩn hoá email: bỏ BOM (file PowerShell utf8 hay dính), khoảng trắng, lowercase."""
     return (email or "").replace("\ufeff", "").strip().lower()
+
+
+def synthetic_fastlogin_email(url: str) -> str:
+    """Sinh định danh email giả ổn định cho dòng chỉ có fast-login URL."""
+    h = hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()[:12]
+    return f"fastlogin-{h}{FASTLOGIN_DOMAIN}"
+
+
+def is_synthetic_email(email: str) -> bool:
+    return norm_email(email).endswith(FASTLOGIN_DOMAIN)
 
 
 @dataclass
@@ -36,13 +48,19 @@ def load_accounts(path: pathlib.Path) -> list[Account]:
         s = line.replace("\ufeff", "").strip()
         if not s or s.startswith("#"):
             continue
+        if s.lower().startswith(("http://", "https://")) and "|" not in s:
+            out.append(Account(email=synthetic_fastlogin_email(s), password="", login_url=s))
+            continue
         parts = [p.strip() for p in s.split("|")]
         if len(parts) < 2:
-            raise ValueError(f"{path.name}:{i}: cần tối thiểu email|password")
+            raise ValueError(f"{path.name}:{i}: cần tối thiểu email|password hoặc URL fast-login")
         while len(parts) < 5:
             parts.append("")
-        out.append(Account(email=norm_email(parts[0]), password=parts[1], totp_secret=parts[2],
-                           imap_app_password=parts[3], login_url=parts[4]))
+        email, pw, totp, imap_pw, login_url = parts[:5]
+        if imap_pw.lower().startswith(("http://", "https://")) and not login_url:
+            login_url, imap_pw = imap_pw, ""
+        out.append(Account(email=norm_email(email), password=pw, totp_secret=totp,
+                           imap_app_password=imap_pw, login_url=login_url))
     return out
 
 

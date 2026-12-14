@@ -16,6 +16,38 @@ from .proxy_pool import Proxy, ProxyPool
 from .workbuddy import WorkBuddy
 
 
+NON_RETRYABLE_STATUSES = (
+    "FAIL_RISK_RESTRICTED",
+    "FAIL_GOOGLE_CAPTCHA",
+    "FAIL_GOOGLE_CHALLENGE",
+    "FAIL_GOOGLE_BLOCKED",
+    "FAIL_NEED_PASSWORD",
+    "FAIL_LINK_DEAD",
+)
+
+_PERMANENT_AUTH_HINTS = (
+    "permanent:",
+    "wrong_totp",
+    "wrong_cred",
+    "wrong code",
+    "sai mã",
+    "invalid code",
+    "mã không hợp lệ",
+    "wrong password",
+    "sai mật khẩu",
+    "couldn't find your google account",
+    "không tìm thấy tài khoản google",
+    "từ chối mã totp",
+    "từ chối thông tin đăng nhập",
+    "không có password",
+)
+
+
+def _is_permanent_auth_error(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(h in low for h in _PERMANENT_AUTH_HINTS)
+
+
 class Runner:
     def __init__(self, cfg: dict, pool: Optional[ProxyPool], store: store_mod.Store, log, headless=None):
         self.cfg = cfg
@@ -57,6 +89,7 @@ class Runner:
     # -------------------------------------------------------------------- core
     async def run_one(self, acc: store_mod.Account, ref_link: str) -> dict:
         attempts = int(self.cfg["run"].get("max_attempts", 3))
+        attempt_timeout_s = float(self.cfg.get("run", {}).get("attempt_timeout_s", 360) or 360)
         status, detail, shot = "FAIL_UNKNOWN", "", None
         proxy_used = "-"
 
@@ -68,7 +101,14 @@ class Runner:
 
             self.log.info(f"[{acc.email}] attempt {attempt}/{attempts} proxy={proxy_used}")
             try:
-                status, detail, shot = await self._attempt(acc, ref_link, proxy)
+                status, detail, shot = await asyncio.wait_for(
+                    self._attempt(acc, ref_link, proxy),
+                    timeout=attempt_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                status = "FAIL_TIMEOUT"
+                detail = f"quá thời gian attempt ({attempt_timeout_s:.0f}s)"
+                self.log.warning(f"[{acc.email}] {detail}")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -77,13 +117,15 @@ class Runner:
 
             if status.startswith("OK"):
                 break
-            # lỗi do chính sách/identity thì retry vô nghĩa
-            if status in ("FAIL_RISK_RESTRICTED", "FAIL_GOOGLE_CAPTCHA", "FAIL_GOOGLE_BLOCKED"):
+            # lỗi do chính sách/identity/credential sai thì retry vô nghĩa
+            if status in NON_RETRYABLE_STATUSES or (
+                status == "FAIL_GOOGLE_AUTH" and _is_permanent_auth_error(detail)
+            ):
                 break
             if proxy is not None and self.pool is not None:
                 self.pool.mark_failure(proxy, detail)
             if attempt < attempts:
-                backoff = random.uniform(5, 12) * attempt
+                backoff = random.uniform(1.5, 3.5) * attempt
                 self.log.warning(f"[{acc.email}] {status} -> thử lại sau {backoff:.1f}s")
                 await asyncio.sleep(backoff)
 
@@ -113,17 +155,37 @@ class Runner:
         shot = None
 
         try:
+            auth_email = "" if store_mod.is_synthetic_email(acc.email) else acc.email
             # 0) nếu acc mua dạng "link bấm là đăng nhập" -> tiêu thụ link trước
             if acc.login_url:
                 from . import fastlogin
-                self.log.info(f"[{acc.email}] tiêu thụ fast-login link...")
-                ok, link_email, detail = await fastlogin.consume(ctx, acc.login_url, self.log)
-                if not ok:
-                    shot = await self._shot(page, acc.email, "link-dead")
-                    return "FAIL_LINK_DEAD", detail, shot
-                self.log.info(f"[{acc.email}] link OK: {detail}")
-                if link_email and norm_email(link_email) != acc.key:
-                    self.log.warning(f"[{acc.email}] link trả acc {link_email} != email khai báo")
+                try:
+                    existing_cookies = await ctx.cookies()
+                except Exception:  # noqa: BLE001
+                    existing_cookies = []
+                has_sid = any(
+                    c.get("name") == "SID" and "google" in (c.get("domain") or "")
+                    for c in existing_cookies
+                )
+                if has_sid:
+                    self.log.info(f"[{acc.email}] profile đã có SID Google -> bỏ qua mở lại fast-login")
+                else:
+                    self.log.info(f"[{acc.email}] tiêu thụ fast-login link...")
+                    ok, link_email, detail = await fastlogin.consume(ctx, acc.login_url, self.log)
+                    if link_email:
+                        if store_mod.is_synthetic_email(acc.email):
+                            auth_email = link_email
+                            self.log.info(f"[{acc.email}] email thật từ link: {auth_email}")
+                        elif norm_email(link_email) != acc.key:
+                            self.log.warning(f"[{acc.email}] link trả acc {link_email} != email khai báo")
+                    if not ok:
+                        if acc.password:
+                            self.log.warning(f"[{acc.email}] {detail} -> chuyển sang đăng nhập bằng mật khẩu")
+                        else:
+                            shot = await self._shot(page, acc.email, "link-dead")
+                            return "FAIL_LINK_DEAD", detail, shot
+                    else:
+                        self.log.info(f"[{acc.email}] link OK: {detail}")
 
             # 0b) làm sạch phiên Keycloak cũ (nếu lần trước đã dính 403)
             await wb.clear_keycloak_session()
@@ -154,7 +216,7 @@ class Runner:
                 # 4) đăng nhập Google
                 try:
                     await google_auth.login(
-                        page, acc.email, acc.password, acc.totp_secret, log=self.log,
+                        page, auth_email, acc.password, acc.totp_secret, log=self.log,
                         timeout_ms=300000,
                         captcha_key=(self.cfg.get("captcha", {}).get("api_key") or ""),
                         captcha_provider=self.cfg.get("captcha", {}).get("provider", "capsolver"),
@@ -168,9 +230,22 @@ class Runner:
                 except google_auth.GoogleChallenge as exc:
                     shot = await self._shot(page, acc.email, "google-challenge")
                     return "FAIL_GOOGLE_CHALLENGE", f"{exc} -> cần totp_secret hoặc warm profile", shot
+                except google_auth.GoogleInvalidCreds as exc:
+                    shot = await self._shot(page, acc.email, "google-auth-failed")
+                    if not acc.password and (
+                        "challenge/pwd" in (page.url or "") or "không có password" in str(exc)
+                    ):
+                        return ("FAIL_NEED_PASSWORD",
+                                "link/cookie chỉ tạo phiên một phần, Google đòi mật khẩu "
+                                "-> cần email|password", shot)
+                    return "FAIL_GOOGLE_AUTH", f"permanent: {exc}"[:200], shot
                 except google_auth.GoogleAuthFailed as exc:
                     shot = await self._shot(page, acc.email, "google-auth-failed")
-                    if "challenge/pwd" in (page.url or "") or "mật khẩu" in str(exc):
+                    if not acc.password and (
+                        "challenge/pwd" in (page.url or "")
+                        or "mật khẩu" in str(exc)
+                        or "không có password" in str(exc)
+                    ):
                         return ("FAIL_NEED_PASSWORD",
                                 "link/cookie chỉ tạo phiên một phần, Google đòi mật khẩu "
                                 "-> cần email|password", shot)
@@ -185,11 +260,15 @@ class Runner:
                                 "Keycloak first-broker-login trả 403 Account Access Restricted", shot)
                     return "FAIL_OAUTH_RETURN", f"không quay lại app, url={page.url[:110]}", shot
 
-                await asyncio.sleep(random.uniform(2, 4))
+                await asyncio.sleep(random.uniform(0.4, 0.8))
                 await wb.handle_invite_applied()
 
                 # 6) form bổ sung (nếu có)
-                ok, detail = await wb.complete_signup_form(acc)
+                signup_acc = acc if (auth_email == acc.email or not auth_email) else store_mod.Account(
+                    email=auth_email, password=acc.password, totp_secret=acc.totp_secret,
+                    imap_app_password=acc.imap_app_password, login_url=acc.login_url,
+                )
+                ok, detail = await wb.complete_signup_form(signup_acc)
                 if not ok and "không xác định" not in detail:
                     shot = await self._shot(page, acc.email, "signup-failed")
                     if "risk" in detail:
@@ -213,7 +292,7 @@ class Runner:
 
         finally:
             try:
-                await ctx.close()
+                await asyncio.wait_for(ctx.close(), timeout=10)
             except Exception:  # noqa: BLE001
                 pass
 

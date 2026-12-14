@@ -376,7 +376,7 @@
         activateWithMax: true
         mail:
           apiKey: ""
-          product: "4165"
+          product: "466"
           amount: 1
           autoBuy: true
         proxy:

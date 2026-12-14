@@ -154,7 +154,18 @@ def init_script(fp: dict) -> str:
     return _INIT_JS.replace("__FP_JSON__", json.dumps(fp, ensure_ascii=False))
 
 
-def launch_args(headless: bool = True) -> list[str]:
+def launch_args(headless: bool = True, stealth: bool = False) -> list[str]:
+    if not stealth:
+        # Chrome thật qua patchright: giữ tham số tối thiểu như trình duyệt thường,
+        # không tắt DPAPI (--password-store=basic) và không gắn flag bất thường.
+        args = [
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-popup-blocking",
+        ]
+        if not headless:
+            args += ["--window-size=1280,860"]
+        return args
     args = [
         "--disable-blink-features=AutomationControlled",
         "--disable-features=AutomationControlled,InterestFeedContentSuggestions",

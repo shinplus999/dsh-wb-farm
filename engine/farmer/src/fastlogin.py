@@ -19,6 +19,7 @@ from typing import Optional
 
 SID_FAMILY = ("SID", "HSID", "SSID", "APISID", "SAPISID")
 EMAIL_RX = re.compile(r"[\w.+-]+@(?:gmail|googlemail)\.[\w.]+", re.I)
+ANY_EMAIL_RX = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+", re.I)
 
 
 async def consume(ctx, url: str, log=None, timeout_s: int = 90) -> tuple[bool, Optional[str], str]:
@@ -33,11 +34,17 @@ async def consume(ctx, url: str, log=None, timeout_s: int = 90) -> tuple[bool, O
     deadline = loop.time() + timeout_s
     while loop.time() < deadline:
         u = page.url or ""
-        if "fast-login" not in u and ("myaccount.google.com" in u or "accounts.google.com" in u
-                                      or u.rstrip("/").endswith("google.com")):
+        if "fast-login" not in u and "mergesession" not in u.lower() and (
+            "myaccount.google.com" in u or "accounts.google.com" in u
+            or u.rstrip("/").endswith("google.com")
+        ):
             break
-        await asyncio.sleep(1)
-    await asyncio.sleep(3)
+        await asyncio.sleep(0.2)
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=8000)
+    except Exception:  # noqa: BLE001
+        pass
+    await asyncio.sleep(0.6)
 
     try:
         cookies = await ctx.cookies()
@@ -49,7 +56,7 @@ async def consume(ctx, url: str, log=None, timeout_s: int = 90) -> tuple[bool, O
     email = None
     try:
         txt = await page.evaluate("() => document.body ? document.body.innerText.slice(0,4000) : ''")
-        m = EMAIL_RX.search(txt or "")
+        m = EMAIL_RX.search(txt or "") or ANY_EMAIL_RX.search(txt or "")
         email = m.group(0) if m else None
     except Exception:  # noqa: BLE001
         pass
@@ -58,22 +65,30 @@ async def consume(ctx, url: str, log=None, timeout_s: int = 90) -> tuple[bool, O
     logged_in_core = None
     try:
         await page.goto("https://accounts.google.com/", wait_until="domcontentloaded", timeout=60000)
-        await asyncio.sleep(3)
+        await asyncio.sleep(0.8)
         txt2 = (await page.evaluate("() => document.body ? document.body.innerText : ''")) or ""
-        asks_login = ("Email hoặc số điện thoại" in txt2 or "Email or phone" in txt2
-                      or "Nhập mật khẩu" in txt2 or "Enter your password" in txt2)
+        asks_login = (
+            "Email hoặc số điện thoại" in txt2
+            or "Email or phone" in txt2
+            or "Nhập mật khẩu" in txt2
+            or "Enter your password" in txt2
+            or "Đã đăng xuất" in txt2
+            or "Signed out" in txt2
+        )
         logged_in_core = not asks_login
+        if not email:
+            m2 = EMAIL_RX.search(txt2) or ANY_EMAIL_RX.search(txt2)
+            if m2:
+                email = m2.group(0)
         cookies2 = await ctx.cookies()
         names2 = {c["name"] for c in cookies2 if "google" in (c.get("domain") or "")}
-        have2 = [n for n in SID_FAMILY if n in names2]
-        if len(have2) > len(have):
-            have = have2
-            if log:
-                log.info(f"[link] sau khi mở accounts.google.com có thêm: {have2}")
+        have = [n for n in SID_FAMILY if n in names2]
+        if log and have:
+            log.info(f"[link] cookie sau kiểm tra accounts.google.com: {have}")
     except Exception:  # noqa: BLE001
         pass
 
-    ok = "SID" in have
+    ok = ("SID" in have) and (logged_in_core is not False)
     resolved = bool(email) or "google.com" in (page.url or "")
     if log:
         log.info(f"[link] url đích: {page.url[:90]}")
@@ -86,7 +101,6 @@ async def consume(ctx, url: str, log=None, timeout_s: int = 90) -> tuple[bool, O
     if ok:
         return True, email, f"có SID ({len(have)}/{len(SID_FAMILY)} cookie auth)"
     if resolved:
-        # link vẫn dùng được: cứ để flow OAuth chạy rồi đo kết quả thật
-        return True, email, (f"link OK (account {email or '?'}), nhưng thiếu SID "
-                             f"[{have or 'none'}] -> OAuth có thể bị Google từ chối")
+        return False, email, (f"link chỉ mở được myaccount (account {email or '?'}), thiếu SID để OAuth "
+                              f"[{have or 'none'}] -> link đã hết hiệu lực dùng lại hoặc Google/proxy chặn MergeSession")
     return False, email, "link không mở được / không resolve ra account"

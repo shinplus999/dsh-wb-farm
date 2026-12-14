@@ -19099,7 +19099,9 @@ def _env_number(name, default, cast=float):
         return default
 
 
-RESTRICTED_403_ROTATE_MAX = int(_env_number("WB_RESTRICTED_403_ROTATE_MAX", 0, int))
+# PATCHED-BY-OPS: mặc định 0 -> 5: khi một acc bị 403/11140 thì tự thử tiếp
+# (tối đa 5) acc khác trong cùng request thay vì trả lỗi 403 ngay cho client.
+RESTRICTED_403_ROTATE_MAX = int(_env_number("WB_RESTRICTED_403_ROTATE_MAX", 5, int))
 RESTRICTION_WAVE_MIN = max(1, int(_env_number("WB_RESTRICTION_WAVE_MIN", 2, int)))
 RESTRICTION_WAVE_WINDOW = _env_number("WB_RESTRICTION_WAVE_WINDOW", 900.0)
 _RESTRICTION_LOCK = threading.Lock()
@@ -20349,14 +20351,20 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             and not last_403_detail
             and (saw_6004
                  or (last_429 is not None and rate_limit_is_cap(last_429_detail))
-                 or (last_error is None and realm_model_throttled(realm, model)[0]))
+                 or (last_error is None and realm_model_throttled(realm, model)[0])
+                 # PATCHED-BY-OPS: 本模型此刻 0 个可用账号，也要跳付费模型。
+                 # 场景：免费模型被 6004 cap（model_windows.json 里 reset_at 还在几小时后），
+                 # 其余账号又被余额保护/0 积分 park —— 这些账号没有 model_cooldowns，
+                 # realm_model_throttled() 因此返回 False，于是"没有可用账号"直接 503，
+                 # 明明付费同族模型还有号能接。ready_total 是循环前算的本模型可用账号数。
+                 or (last_error is None and ready_total <= 0))
         )
         next_model = _pick_fallback_model(model, visited_models) if can_fallback else ""
         if not next_model:
             break
         fallback_hops += 1
         visited_models.add(next_model)
-        log("model '%s' hit 6004 / quota cap -> falling back to '%s' (hop %d/%d)"
+        log("model '%s' hit 6004 / quota cap / no ready account -> falling back to '%s' (hop %d/%d)"
             % (model, next_model, fallback_hops, wb_model_fallback.MAX_FALLBACK_HOPS))
         model = next_model
         base_upstream_body = dict(base_upstream_body, model=model)

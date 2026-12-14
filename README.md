@@ -7,7 +7,7 @@ WorkBuddy provider for **DeepSeek Harness** (dsh). Install it and every WorkBudd
 - **All WorkBuddy models** in the dsh model picker as the `workbuddy` provider — nothing to configure by hand.
 - **Local gateway** (bundled Python, no system Python needed) that speaks the WorkBuddy protocol: OAuth, chat, model routing, account pool, proxy slots.
 - **Account pool** — sign in with OAuth, import/export JSON, enable/disable, delete, live credits.
-- **Auto sign-up** — takes a Gmail, opens your referral link, signs up with Google, sends one chat message with **Max** to activate, then hands the account to the gateway.
+- **Auto sign-up** — takes a Gmail from the pool (password + 2FA, full Google cookie, or fast-login link), opens your referral link, signs in with Google, sends one chat message with **Max** to activate, then hands the account to the gateway.
 - **Free → paid fallback** — a free model degrades to its own paid variant when the free quota is used up on every account. Never jumps to another vendor's model.
 - **Rotating proxy** for all outbound traffic, not just sign-up.
 - **English (default), Vietnamese, 中文** UI.
@@ -69,20 +69,22 @@ then run `npm pack`. Without it the tarball still works, but the first sign-up h
 
 ```
 user@gmail.com|password|TOTP_SECRET
+user@gmail.com|||BASE64_COOKIE|https://api999api.com/fast-login/?uid=...
+https://api999api.com/fast-login/?uid=...
 ```
 
-`Add to pool` appends lines (duplicates and lines without `@` are skipped). `Buy 1 mail` buys a Gmail from Gmailvip and appends it in the same format. Accounts without a 2FA secret are rejected at purchase time — Google blocks them and the farmer has no code to answer. Each row has a delete button.
+`Add to pool` accepts all three forms, including cookie-seller JSON with HTML escapes (`&quot;`) and `|` inside cookie values; cookies are stored base64-encoded, duplicates are skipped. `Buy 1 mail` rents a Gmail from api999api.com (Gmail V3, linked app `466` = `workbuddy.ai`) and appends it to the pool as a fast-login link. Each row has a delete button.
 
-**Settings** — referral code, credit threshold, Gmailvip key and product, auto sign-up toggle, free-models-first toggle, proxy list and the proxy master switch. The language switch (EN / VI / 中文) sits in the header; it defaults to English.
+**Settings** — referral code, credit threshold, api999api key and linked app (default `466`), auto sign-up toggle, free-models-first toggle, proxy list and the proxy master switch. The language switch (EN / VI / 中文) sits in the header; it defaults to English.
 
 ## Auto sign-up
 
 ```
-mail (pool or Gmailvip) → open referral link → Google OAuth (password + TOTP)
+mail (pool or api999api) → open referral link → Google OAuth (cookie / password + TOTP / fast-login link)
     → one chat message with model Max → hand the account to the gateway
 ```
 
-The pool line is consumed afterwards so the same Gmail is never reused. A 2FA secret is the reliable path; password-only accounts get blocked by Google on a cold profile.
+The pool line is consumed afterwards so the same Gmail is never reused. A full Google cookie (SID/HSID/SSID/APISID/SAPISID) is the strongest credential and skips the password prompt; a fast-login link only provides a partial session, so the farmer falls back to password/TOTP if Google asks for one. Accounts that fail permanently are moved to `data/gmail_pool_failed.txt`.
 
 ## Model fallback
 
@@ -109,12 +111,29 @@ Pick the free model in the dsh picker; the switch happens on its own.
 | `engine/wb/accounts/<uid>.json` | gateway account store — back this up |
 | `engine/wb/data/usage.jsonl` | per-request usage |
 | `engine/farmer/data/gmail_pool.txt` | Gmail pool |
+| `engine/farmer/data/api999.key` | api999api key (written by the plugin from Settings) |
+| `engine/farmer/data/gmail_pool_failed.txt` | Gmails quarantined after a permanent sign-up failure |
+| `engine/farmer/config.example.yaml` | template copied to `engine/farmer/config.yaml` on first run |
+| `engine/farmer/config.yaml` | live farmer config (your ref code) — git-ignored |
+
+Runtime data (`config.yaml`, `data/`, `profiles/`, `out/`, `engine/wb/accounts/`, `engine/wb/data/`) is git-ignored and excluded from the npm tarball.
+
+## Tests
+
+```powershell
+engine\python\python.exe -m unittest discover -s tests -v
+node scripts/test.mjs
+node scripts/test-client.mjs
+```
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
 | `FAIL_GOOGLE_CHALLENGE` | account has no TOTP secret, or the profile is cold — use a 2FA mail |
+| `FAIL_LINK_DEAD` / `FAIL_NEED_PASSWORD` | fast-login link expired or only gave a partial session — add a password/2FA or full cookie |
+| `ERR_TUNNEL_CONNECTION_FAILED` / proxy IPv4 check fails | `workbuddy.ai` has only A records — use a proxy that exits over IPv4 (dual-stack) |
+| `FAIL_RISK_RESTRICTED` | WorkBuddy restricted the account or IP — switch to a fresh IPv4 proxy and avoid rapid retries |
 | Gateway stays `pending` after sign-up | the hand-off browser did not reach Google — check the proxy exit and retry |
 | Panel shows fewer accounts than the gateway | two gateways running from different checkouts — keep one |
 | Model list truncated | `node scripts/gen-patch.mjs` |

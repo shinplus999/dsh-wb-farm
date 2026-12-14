@@ -67,7 +67,19 @@ def parse_cookie_payload(raw: str | bytes | dict | list) -> list[dict]:
     data: Any = raw
     if isinstance(raw, (str, bytes)):
         text = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
+        # Cookie dán tay / seller có thể bị HTML-escape: &quot; thay cho "
+        if "&quot;" in text or "&#34;" in text:
+            import html as _html
+            text = _html.unescape(text)
         text = text.strip()
+        # Có seller bọc thêm 1 lớp JSON-string: "[{\"name\": ...}]"
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+            try:
+                inner = json.loads(text)
+                if isinstance(inner, str):
+                    text = inner.strip()
+            except Exception:  # noqa: BLE001
+                pass
         if text.startswith("{") or text.startswith("["):
             data = json.loads(text)
         else:

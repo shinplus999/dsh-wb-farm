@@ -101,7 +101,7 @@ function build(models) {
   out.push('        activateWithMax: true')
   out.push('        mail:')
   out.push('          apiKey: ""')
-  out.push('          product: "4165"')
+  out.push('          product: "466"')
   out.push('          amount: 1')
   out.push('          autoBuy: true')
   out.push('        proxy:')

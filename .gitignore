@@ -15,6 +15,9 @@ engine/farmer/data/
 engine/farmer/profiles/
 engine/farmer/out/
 
+# live farmer config (chứa ref code của người dùng) — template là config.example.yaml
+engine/farmer/config.yaml
+
 # python
 __pycache__/
 *.py[cod]

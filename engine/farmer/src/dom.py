@@ -18,7 +18,7 @@ async def first_visible(page: Page, selectors: Iterable[str], timeout_ms: int = 
                     return loc
             except Exception:  # noqa: BLE001
                 continue
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.1)
     return None
 
 
@@ -71,7 +71,10 @@ async def fill_any(page: Page, selectors: Iterable[str], value: str, timeout_ms:
 
 async def body_text(page: Page, limit: int = 4000) -> str:
     try:
-        txt = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        txt = await asyncio.wait_for(
+            page.evaluate("() => document.body ? document.body.innerText : ''"),
+            timeout=8.0,
+        )
         return (txt or "")[:limit]
     except Exception:  # noqa: BLE001
         return ""
@@ -94,5 +97,5 @@ async def wait_url_contains(page: Page, parts: Iterable[str], timeout_ms: int = 
         for p in parts:
             if p in url:
                 return p
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.15)
     return None

@@ -1,16 +1,18 @@
-"""Mua mail tự động từ Gmailvip.vn (product 4165) và nạp vào pool của tool.
+"""Mua mail tự động từ api999api.com — Gmail V3 (thuê theo linked app).
 
-Tài liệu: https://gmailvip.vn/document-api
-  GET  /api/profile.php?api_key=..            -> số dư
-  GET  /api/products.php?api_key=..           -> danh mục + sản phẩm
-  GET  /api/product.php?api_key=..&product=ID -> chi tiết + giá
-  POST /api/buy_product  (form-data)          -> action=buyProduct&id=&amount=&api_key=
-  GET  /api/order.php?api_key=..&order=TRANS  -> chi tiết đơn
+Tài liệu: https://api999api.com/gmail_v3/docs.php
+Base URL: https://api999api.com/gmail_v3/api.php
 
-Sản phẩm 4165 trả về mỗi dòng dạng:
-    Gmail|Pass|Cookie|Recover-Email|2FA|link
-Tool chỉ dùng Gmail|Pass|2FA cho OAuth; cookie/link bỏ qua (đã kiểm chứng là
-không dùng được cho OAuth của app bên thứ ba).
+  POST  key, qty (1..100), linked_app_id | linked_app_name, format=link|acc_link
+  GET   ?action=check[&linked_app_id=..]          (không cần key)
+  GET   ?action=history&key=..&page=..&per_page=..
+
+API chỉ trả fast-login link (không có pass/cookie):
+  format=link      -> mỗi acc là 1 URL fast-login
+  format=acc_link  -> "acc|link" (kèm email để đối chiếu / đặt tên pool)
+
+Pool line của farmer: email|pass|totp|cookie_b64|link — nên acc_link được ghi
+thành "email||||link" (các field giữa để trống).
 """
 
 from __future__ import annotations
@@ -19,12 +21,15 @@ import json
 import os
 import pathlib
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = "https://gmailvip.vn/api"
-DEFAULT_KEY = "YOUR_GMAILVIP_API_KEY"
-DEFAULT_PRODUCT = "4165"
+BASE = "https://api999api.com/gmail_v3/api.php"
+DEFAULT_KEY = "YOUR_API999_KEY"
+DEFAULT_APP = "466"          # linked app "workbuddy.ai"
+DEFAULT_FORMAT = "acc_link"  # link | acc_link
+MAX_QTY = 100
 
 
 class MailBuyError(RuntimeError):
@@ -32,174 +37,211 @@ class MailBuyError(RuntimeError):
 
 
 def api_key() -> str:
-    return os.environ.get("GMAILVIP_API_KEY") or DEFAULT_KEY
+    """Key api999api: env trước, rồi data/api999.key (engine.js ghi từ panel)."""
+    for name in ("API999_KEY", "API999API_KEY", "GMAILV3_KEY"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v
+    try:
+        p = pathlib.Path(__file__).resolve().parent.parent / "data" / "api999.key"
+        if p.exists():
+            v = p.read_text(encoding="utf-8").strip()
+            if v:
+                return v
+    except OSError:
+        pass
+    return DEFAULT_KEY
 
 
-def _get(path: str, params: dict | None = None, timeout: int = 40) -> dict:
-    q = {"api_key": api_key()}
-    q.update(params or {})
-    url = f"{BASE}/{path}?{urllib.parse.urlencode(q)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+def _call(params: dict | None = None, form: dict | None = None, timeout: int = 60) -> dict:
+    """Gọi api999api; trả JSON (kể cả JSON lỗi HTTP 400/404 để đọc 'error')."""
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    if form is not None:
+        data = urllib.parse.urlencode(dict(form, key=api_key())).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        url = BASE
+        method = "POST"
+    else:
+        q = dict(params or {})
+        q.setdefault("key", api_key())
+        url = f"{BASE}?{urllib.parse.urlencode(q)}"
+        data = None
+        method = "GET"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    body = ""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
     except Exception as exc:  # noqa: BLE001
-        raise MailBuyError(f"GET {path} lỗi: {type(exc).__name__}: {exc}") from exc
+        raise MailBuyError(f"api999api lỗi mạng: {type(exc).__name__}: {exc}") from exc
     try:
-        return json.loads(body)
+        d = json.loads(body)
     except ValueError as exc:
-        raise MailBuyError(f"GET {path} trả về không phải JSON: {body[:200]}") from exc
+        raise MailBuyError(f"api999api trả về không phải JSON: {body[:200]}") from exc
+    if not isinstance(d, dict):
+        raise MailBuyError(f"api999api trả về lạ: {str(d)[:200]}")
+    return d
 
 
-def _post(path: str, form: dict, timeout: int = 90) -> dict:
-    form = dict(form, api_key=api_key())
-    data = urllib.parse.urlencode(form).encode()
-    req = urllib.request.Request(
-        f"{BASE}/{path}", data=data, method="POST",
-        headers={"User-Agent": "Mozilla/5.0",
-                 "Content-Type": "application/x-www-form-urlencoded"})
+def _need_ok(d: dict, action: str) -> dict:
+    if not d.get("success"):
+        err = d.get("error") or d.get("msg") or "unknown error"
+        extra = {k: v for k, v in d.items() if k not in ("success", "error", "msg")}
+        tail = f" ({json.dumps(extra, ensure_ascii=False)[:160]})" if extra else ""
+        raise MailBuyError(f"{action}: {err}{tail}")
+    return d
+
+
+def check_apps() -> list[dict]:
+    """Danh sách linked app đang mở (id/name/price/available/status)."""
+    d = _need_ok(_call({"action": "check"}), "check")
+    return list(d.get("linked_apps") or [])
+
+
+def app_info(app: str = DEFAULT_APP) -> dict:
+    """Thông tin 1 linked app theo id hoặc tên."""
+    app = str(app or DEFAULT_APP).strip()
+    params: dict = {"action": "check"}
+    if app.isdigit():
+        params["linked_app_id"] = app
+    else:
+        params["linked_app_name"] = app
+    d = _need_ok(_call(params), "check")
+    return {
+        "id": d.get("linked_app_id"),
+        "name": d.get("linked_app") or app,
+        "price": float(d.get("price") or 0),
+        "available": int(d.get("available") or 0),
+        "status": str(d.get("status") or ""),
+        "is_special": bool(d.get("is_special")),
+    }
+
+
+def rent(app: str = DEFAULT_APP, amount: int = 1, fmt: str = DEFAULT_FORMAT) -> dict:
+    """Thuê `amount` acc của linked app; trả nguyên JSON của API."""
+    app = str(app or DEFAULT_APP).strip()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = r.read().decode("utf-8", "replace")
-    except Exception as exc:  # noqa: BLE001
-        raise MailBuyError(f"POST {path} lỗi: {type(exc).__name__}: {exc}") from exc
-    try:
-        return json.loads(body)
-    except ValueError as exc:
-        raise MailBuyError(f"POST {path} trả về không phải JSON: {body[:200]}") from exc
-
-
-# ------------------------------------------------------------------ API
-def profile() -> dict:
-    d = _get("profile.php")
-    if d.get("status") != "success":
-        raise MailBuyError(f"profile: {d.get('msg')}")
-    return d.get("data") or {}
-
-
-def balance() -> float:
-    try:
-        return float(profile().get("money") or 0)
+        amount = int(amount)
     except (TypeError, ValueError):
-        return 0.0
+        raise MailBuyError("amount không hợp lệ") from None
+    if amount < 1:
+        raise MailBuyError("amount phải >= 1")
+    if amount > MAX_QTY:
+        raise MailBuyError(f"amount tối đa {MAX_QTY} (giới hạn mỗi đơn của api999api)")
+    if fmt not in ("link", "acc_link"):
+        raise MailBuyError("format chỉ nhận 'link' hoặc 'acc_link'")
+    form = {"qty": str(amount), "format": fmt}
+    if app.isdigit():
+        form["linked_app_id"] = app
+    else:
+        form["linked_app_name"] = app
+    return _need_ok(_call(form=form), "rent")
 
 
-def product_info(product_id: str = DEFAULT_PRODUCT) -> dict:
-    d = _get("product.php", {"product": product_id})
-    if d.get("status") != "success":
-        raise MailBuyError(f"product: {d.get('msg')}")
-    rows = d.get("product") or []
-    return rows[0] if rows else {}
+def history(page: int = 1, per_page: int = 20, app: str = "") -> dict:
+    """Lịch sử thuê của key hiện tại (mới nhất trước)."""
+    params: dict = {"action": "history", "page": str(int(page)), "per_page": str(int(per_page))}
+    if app:
+        app = str(app).strip()
+        if app.isdigit():
+            params["linked_app_id"] = app
+        else:
+            params["linked_app_name"] = app
+    return _need_ok(_call(params), "history")
 
 
-def buy(product_id: str = DEFAULT_PRODUCT, amount: int = 1, coupon: str = "") -> dict:
-    d = _post("buy_product", {"action": "buyProduct", "id": str(product_id),
-                              "amount": str(int(amount)), "coupon": coupon})
-    if d.get("status") != "success":
-        raise MailBuyError(f"buy: {d.get('msg')}")
-    return d
-
-
-def order(trans_id: str) -> dict:
-    d = _get("order.php", {"order": trans_id})
-    if d.get("status") != "success":
-        raise MailBuyError(f"order: {d.get('msg')}")
-    return d
-
-
-# --------------------------------------------------------------- parsing
-def parse_line(raw: str) -> dict:
-    """Bóc 1 dòng dữ liệu của Gmailvip thành các trường, dựa vào NỘI DUNG.
-
-    Seller ghi "format random" và thực tế đơn 4165 trả về 11 field:
-        Gmail | Pass | 2FA(32 base32) | link-fast-login | Cookie(JSON) | <mảnh cookie>
-    nên không thể chia theo vị trí cố định. Ở đây nhận diện theo hình dạng:
-      - có '@' + không phải URL  -> email
-      - base32 16..40 ký tự      -> TOTP secret
-      - bắt đầu bằng http        -> link
-      - bắt đầu bằng '[' hoặc '{'-> cookie JSON (có thể bị HTML-escape)
-      - field ngay sau email     -> password
-    """
-    parts = [p.strip() for p in str(raw).split("|")]
-    acc = {"email": "", "password": "", "cookie": "", "recover": "",
-           "totp": "", "link": "", "raw": raw}
-
-    def looks_totp(s: str) -> bool:
-        s = s.replace(" ", "").replace("-", "")
-        return 16 <= len(s) <= 40 and s.isalnum() and s.upper() == s and "@" not in s \
-            and not s.startswith("http")
-
-    for i, p in enumerate(parts):
-        if not p:
+def parse_accounts(d: dict) -> list[dict]:
+    """accounts[] -> [{'email': str, 'link': str}]. Chấp nhận cả format=link/acc_link."""
+    out: list[dict] = []
+    for a in d.get("accounts") or []:
+        if not isinstance(a, dict):
             continue
-        low = p.lower()
-        if not acc["email"] and "@" in p and not low.startswith("http") and " " not in p:
-            acc["email"] = p
-            if i + 1 < len(parts) and parts[i + 1] and not parts[i + 1].lower().startswith("http"):
-                acc["password"] = parts[i + 1]
+        link = str(a.get("link") or "").strip()
+        email = str(a.get("acc") or "").strip()
+        formatted = str(a.get("formatted") or "").strip()
+        if "|" in formatted:
+            left, right = formatted.split("|", 1)
+            if not email and left.strip():
+                email = left.strip()
+            if not link and right.strip().startswith("http"):
+                link = right.strip()
+        if not link and formatted.startswith("http"):
+            link = formatted
+        if not link:
             continue
-        if not acc["totp"] and looks_totp(p):
-            acc["totp"] = p.replace(" ", "")
-            continue
-        if not acc["link"] and low.startswith("http"):
-            acc["link"] = p
-            continue
-        if not acc["cookie"] and (p.startswith("[") or p.startswith("{")):
-            acc["cookie"] = p
-            continue
-    if not acc["password"]:
-        for p in parts[1:4]:
-            if p and not p.lower().startswith("http") and not looks_totp(p) \
-                    and not p.startswith("[") and not p.startswith("{"):
-                acc["password"] = p
-                break
-    return acc
+        out.append({"email": email, "link": link})
+    return out
 
 
 def pool_line(acc: dict) -> str:
-    """Dòng cho data/gmail_pool.txt: email|password|totp."""
-    return f"{acc['email']}|{acc['password']}|{acc['totp']}"
+    """Dòng cho data/gmail_pool.txt: email||||link (không pass/totp/cookie)."""
+    link = str(acc.get("link") or "").strip()
+    email = str(acc.get("email") or "").strip()
+    if not email:
+        return link
+    return f"{email}||||{link}"
 
 
 def append_pool(pool_path: pathlib.Path, accounts: list[dict]) -> int:
     pool_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = set()
+    existing_emails: set[str] = set()
+    existing_links: set[str] = set()
     if pool_path.exists():
         for line in pool_path.read_text(encoding="utf-8-sig").splitlines():
             s = line.replace("\ufeff", "").strip()
-            if s and not s.startswith("#"):
-                existing.add(s.split("|")[0].lower())
+            if not s or s.startswith("#"):
+                continue
+            cols = [c.strip() for c in s.split("|")]
+            if cols and cols[0] and "@" in cols[0]:
+                existing_emails.add(cols[0].lower())
+            link = cols[4] if len(cols) >= 5 and cols[4] else ""
+            if not link and cols and cols[0].lower().startswith(("http://", "https://")):
+                link = cols[0]
+            if link:
+                existing_links.add(link)
     added = 0
     with pool_path.open("a", encoding="utf-8") as fh:
         fh.write(f"# --- mua luc {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
         for a in accounts:
-            if not a.get("email") or a["email"].lower() in existing:
+            link = str(a.get("link") or "").strip()
+            email = str(a.get("email") or "").strip()
+            if not link:
+                continue
+            if (email and email.lower() in existing_emails) or link in existing_links:
                 continue
             fh.write(pool_line(a) + "\n")
+            if email:
+                existing_emails.add(email.lower())
+            existing_links.add(link)
             added += 1
     return added
 
 
-def buy_to_pool(pool_path: pathlib.Path, product_id: str = DEFAULT_PRODUCT,
-                amount: int = 1, log=print) -> dict:
-    info = product_info(product_id)
+def buy_to_pool(pool_path: pathlib.Path, app: str = DEFAULT_APP, amount: int = 1,
+                log=print, fmt: str = DEFAULT_FORMAT) -> dict:
+    info = app_info(app)
     price = float(info.get("price") or 0)
-    bal = balance()
-    log(f"[mailbuy] {info.get('name','')[:60]}")
-    log(f"[mailbuy] giá {price:.0f}đ x {amount} = {price * amount:.0f}đ | số dư {bal:.0f}đ")
-    if price * amount > bal:
-        raise MailBuyError(f"số dư không đủ ({bal:.0f} < {price * amount:.0f})")
-
-    res = buy(product_id, amount)
-    rows = [parse_line(x) for x in (res.get("data") or [])]
-    rows = [r for r in rows if r["email"]]
+    log(f"[mailbuy] linked app {info.get('id')}: {str(info.get('name', ''))[:60]} | giá {price:.0f}đ/acc | tồn {info.get('available')}")
+    res = rent(app, amount, fmt=fmt)
+    rows = parse_accounts(res)
     if not rows:
-        raise MailBuyError(f"đơn {res.get('trans_id')} không có dòng dữ liệu: {res}")
-
+        raise MailBuyError(f"đơn không có dòng dữ liệu: {str(res)[:200]}")
     added = append_pool(pool_path, rows)
-    log(f"[mailbuy] đơn {res.get('trans_id')} | nhận {len(rows)} acc | thêm vào pool {added}")
+    cost = float(res.get("total_cost") or 0)
+    balance = res.get("remaining_balance")
+    log(f"[mailbuy] thuê {res.get('quantity', len(rows))} acc | tốn {cost:.0f}đ"
+        + (f" | còn {float(balance):.0f}đ" if isinstance(balance, (int, float)) else "")
+        + f" | thêm vào pool {added}")
     for r in rows:
-        has_pw = "có" if r["password"] else "KHÔNG"
-        has_2fa = "có" if r["totp"] else "không"
-        log(f"[mailbuy]   {r['email']:<38} pass={has_pw} 2fa={has_2fa} cookie={'có' if r['cookie'] else 'không'}")
-    return {"trans_id": res.get("trans_id"), "accounts": rows, "added": added}
+        log(f"[mailbuy]   {r['email'] or '(link)' :<40} link={'có' if r['link'] else 'KHÔNG'}")
+    return {
+        "quantity": int(res.get("quantity") or len(rows)),
+        "cost": cost,
+        "balance": float(balance) if isinstance(balance, (int, float)) else 0.0,
+        "linked_app": res.get("linked_app") or info.get("name"),
+        "linked_app_id": res.get("linked_app_id") or info.get("id"),
+        "accounts": rows,
+        "added": added,
+    }
