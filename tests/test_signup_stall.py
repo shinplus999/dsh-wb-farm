@@ -10,9 +10,12 @@ network, no real Gmail, no proxy. Run with:
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -453,6 +456,26 @@ class AutorenewStreamTests(unittest.TestCase):
         self.assertEqual(wb_autorenew.extract_failure_status("noise\nFAIL_NEED_PASSWORD x"),
                          "FAIL_NEED_PASSWORD")
         self.assertEqual(wb_autorenew.extract_failure_status("OK_ACTIVATED"), "")
+
+    def test_ref_signup_passes_rotating_ref_link(self):
+        import subprocess
+
+        calls = []
+
+        def fake_run(cmd, cwd, timeout):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "ref gắn OK\nOK_ACTIVATED\n", "")
+
+        cfg = dict(self.cfg, farmer_python=sys.executable)
+        link = "https://workbuddy.ai/invite?code=CODEAAAA"
+        with mock.patch.object(wb_autorenew, "_run_stream", side_effect=fake_run):
+            ok, tail = wb_autorenew.ref_signup(
+                cfg, "user@gmail.com", "pw", "", "", "", link)
+        self.assertTrue(ok)
+        self.assertIn("ref gắn OK", tail)
+        run_cmd = [c for c in calls if "run" in c][-1]
+        self.assertIn("--ref", run_cmd)
+        self.assertEqual(run_cmd[run_cmd.index("--ref") + 1], link)
 
     def test_failing_gmail_is_quarantined_out_of_the_pool(self):
         pool = self.farmer / "data" / "gmail_pool.txt"
@@ -919,6 +942,174 @@ class LoginCallbackTests(unittest.TestCase):
         ua = browser_mod._clean_headless_ua()
         self.assertIn("Chrome/", ua)
         self.assertNotIn("Headless", ua)
+
+
+class CreditRefreshTests(unittest.TestCase):
+    """Credits phải tươi và autorenew phải tự chạy khi cạn credit."""
+
+    class _Acc:
+        def __init__(self, uid, remain=0.0, parked=0.0, updated=None):
+            self.uid = uid
+            self.enabled = True
+            self.access_token = "tok"
+            self.account_banned = False
+            self.realm = "intl"
+            self.balance_until = parked
+            self.credits = {"remain": remain, "updated_at": updated if updated is not None else 0.0}
+            self.calls = 0
+
+        def fetch_credits(self):
+            self.calls += 1
+            self.credits = {"remain": 100.0, "updated_at": time.time()}
+            return {"ok": True, "credits": self.credits}
+
+    class _Pool:
+        def __init__(self, accounts, directory):
+            self.accounts = accounts
+            self._lock = threading.RLock()
+            self.dir = directory
+
+        def count_ready(self, realm=None, refresh=True):
+            return sum(1 for a in self.accounts
+                       if a.enabled and not a.account_banned and not a.balance_until)
+
+    def test_stalest_account_skips_balance_parked(self):
+        import wb_accounts
+        now = time.time()
+        parked = self._Acc("parked", parked=now + 3600)
+        stale = self._Acc("stale", updated=now - 7200)
+        with tempfile.TemporaryDirectory() as td:
+            pool = self._Pool([parked, stale], td)
+            r = wb_accounts.CreditsRefresher(pool, interval_seconds=60, warm_start=False)
+            self.assertIs(r.stalest_account(3600, now=now), stale)
+
+    def test_sweep_refreshes_parked_account(self):
+        import wb_accounts
+        now = time.time()
+        parked = self._Acc("parked", parked=now + 3600)
+        with tempfile.TemporaryDirectory() as td:
+            pool = self._Pool([parked], td)
+            r = wb_accounts.CreditsRefresher(pool, interval_seconds=60, warm_start=False, warm_gap=0)
+            self.assertEqual(r.sweep([parked]), 1)
+            self.assertEqual(parked.calls, 1)
+            self.assertEqual(parked.credits["remain"], 100.0)
+
+    def test_repark_empty_balance_and_revive(self):
+        import wb_accounts
+        now = time.time()
+        acc = wb_accounts.Account.__new__(wb_accounts.Account)
+        acc._throttle_lock = threading.Lock()
+        acc._balance_lock = threading.Lock()
+        acc._save_lock = threading.Lock()
+        acc._credit_save_at = 0.0
+        acc.path = ""
+        acc.credits = {"remain": 0.0}
+        acc.balance_until = now - 10
+        self.assertTrue(acc._repark_empty_balance_if_due(now=now))
+        self.assertGreater(acc.balance_until, now)
+        acc.credits = {"remain": 50.0}
+        acc.balance_until = now - 10
+        self.assertTrue(acc.revive_balance_cooldown())
+        self.assertEqual(acc.balance_until, 0.0)
+
+    def test_consume_credit_saves_debounced_and_at_zero(self):
+        import wb_accounts
+        acc = wb_accounts.Account.__new__(wb_accounts.Account)
+        acc._balance_lock = threading.Lock()
+        acc._save_lock = threading.Lock()
+        acc._credit_save_at = 0.0
+        acc.credits = {"remain": 100.0, "used": 0.0, "size": 200.0}
+        acc.path = "dummy.json"
+        saved = []
+
+        def fake_save(_d):
+            saved.append(acc.credits["remain"])
+
+        acc.save = fake_save
+        acc.consume_credit(10)
+        self.assertEqual(acc.credits["remain"], 90.0)
+        self.assertEqual(saved, [90.0])
+        acc.consume_credit(5)
+        self.assertEqual(saved, [90.0])          # trong 2s -> gộp
+        acc.consume_credit(85)
+        self.assertEqual(acc.credits["remain"], 0.0)
+        self.assertEqual(saved, [90.0, 0.0])     # chạm 0 -> ghi ngay
+
+    def test_autorenewer_spawns_only_below_threshold(self):
+        now = time.time()
+        hi = self._Acc("hi", remain=350.0)
+        lo = self._Acc("lo", remain=0.0, parked=now + 3600)
+        with tempfile.TemporaryDirectory() as td:
+            pool = self._Pool([hi, lo], td)
+            ar = wb_autorenew.AutoRenewer(pool, lambda: "intl", td, log=lambda _m: None)
+            with open(os.path.join(td, "autorenew.json"), "w", encoding="utf-8") as fh:
+                json.dump({"enabled": True, "min_credits": 300}, fh)
+            with mock.patch.object(wb_autorenew.subprocess, "Popen") as popen:
+                try:
+                    ar._tick()
+                    self.assertEqual(popen.call_count, 0)   # còn 350 >= 300
+                    hi.credits["remain"] = 100.0
+                    ar._tick()
+                    self.assertEqual(popen.call_count, 1)   # 100 < 300 -> đăng ký
+                finally:
+                    ar._close_log()
+
+
+    def test_autorenewer_uses_total_credit_not_max(self):
+        a = self._Acc("a", remain=200.0)
+        b = self._Acc("b", remain=200.0)
+        with tempfile.TemporaryDirectory() as td:
+            pool = self._Pool([a, b], td)
+            ar = wb_autorenew.AutoRenewer(pool, lambda: "intl", td, log=lambda _m: None)
+            with open(os.path.join(td, "autorenew.json"), "w", encoding="utf-8") as fh:
+                json.dump({"enabled": True, "min_credits": 300}, fh)
+            with mock.patch.object(wb_autorenew.subprocess, "Popen") as popen:
+                try:
+                    ar._tick()
+                    self.assertEqual(popen.call_count, 0)  # tổng 400 >= 300 (max chỉ 200)
+                    a.credits["remain"] = 50.0
+                    b.credits["remain"] = 50.0
+                    ar._tick()
+                    self.assertEqual(popen.call_count, 1)  # tổng 100 < 300
+                finally:
+                    ar._close_log()
+
+
+class RefRotationTests(unittest.TestCase):
+    """Ref code xoay vòng theo acc cũ status ON, tối đa 5 lần/acc."""
+
+    def test_choose_ref_rotates_after_five_and_only_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            def mk(uid, enabled=True, banned=False, added=0):
+                data = {"uid": uid, "nickname": uid + "@gmail.com", "enabled": enabled,
+                        "accountBanned": banned, "accessToken": "tok", "addedAt": added}
+                with open(os.path.join(td, uid + ".json"), "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+
+            mk("u1", added=1)
+            mk("u2", added=2)
+            mk("u3", enabled=False, added=3)
+            mk("u4", banned=True, added=4)
+            codes = {"u1": "CODEAAAA", "u2": "CODEBBBB", "u3": "CODECCCC", "u4": "CODEDDDD"}
+            with mock.patch.object(wb_autorenew, "ACCOUNTS_DIR", td), \
+                 mock.patch.object(wb_autorenew, "fetch_invite_code",
+                                   side_effect=lambda acc, token="": codes[acc["uid"]]):
+                cfg = {"ref_max_uses": 5}
+                uid, code, link = wb_autorenew.choose_ref(cfg)
+                self.assertEqual((uid, code), ("u1", "CODEAAAA"))
+                self.assertEqual(link, "https://workbuddy.ai/invite?code=CODEAAAA")
+                for _ in range(5):
+                    wb_autorenew.mark_ref_used(uid, code)
+                uid2, code2, _ = wb_autorenew.choose_ref(cfg)
+                self.assertEqual((uid2, code2), ("u2", "CODEBBBB"))
+                for _ in range(5):
+                    wb_autorenew.mark_ref_used(uid2, code2)
+                uid3, code3, _ = wb_autorenew.choose_ref(cfg)
+                self.assertEqual((uid3, code3), ("", ""))
+                # acc tắt / banned không bao giờ được chọn
+                state = wb_autorenew._load_ref_state()
+                self.assertNotIn("u3", state["accounts"])
+                self.assertNotIn("u4", state["accounts"])
 
 
 if __name__ == "__main__":

@@ -1375,6 +1375,9 @@ class Account(object):
         # a request finishing while a refresh is in flight must not wait for
         # the upstream round-trip just to subtract its own spend.
         self._balance_lock = threading.Lock()
+        # Debounce disk writes from consume_credit() so the panel (which reads
+        # the account JSON from disk) sees spend without a full write per chunk.
+        self._credit_save_at = 0.0
         # The dashboard snapshots this state while request threads update it.
         # Keep it separate from _refresh_lock, which spans network requests.
         self._throttle_lock = threading.Lock()
@@ -1734,6 +1737,18 @@ class Account(object):
             if size > 0:
                 credits["remain_percent"] = "%.1f%%" % (remain / size * 100.0)
                 credits["used_percent"] = "%.1f%%" % (min(used, size) / size * 100.0)
+            now = time.time()
+            save_path = ""
+            if self.path and (remain <= 0 or now - float(getattr(self, "_credit_save_at", 0.0) or 0.0) >= 2.0):
+                self._credit_save_at = now
+                save_path = self.path
+        if save_path:
+            # Persist outside _balance_lock: save() takes _save_lock and does
+            # file I/O, and the panel reads these files to show live credits.
+            try:
+                self.save(os.path.dirname(save_path))
+            except Exception:
+                pass
 
     def soonest_expiring_days(self):
         """Days until the earliest credit package that still has credits left.
@@ -4036,6 +4051,7 @@ class Account(object):
             res = self._fetch_credits_raw()
             if isinstance(res, dict) and res.get("ok"):
                 self.revive_balance_cooldown()
+                self._repark_empty_balance_if_due()
                 # 档位跟着积分刷新走（#505）：同一处节流、同一个后台循环，
                 # 不新开定时器；失败不写结论，旧值和时间戳原样保留。
                 tier = self._refresh_tier_if_due()
@@ -4172,6 +4188,32 @@ class Account(object):
             self.last_error = ""
             self.last_error_detail = ""
         return True
+
+    def _repark_empty_balance_if_due(self, now=None):
+        """Keep an empty account parked across its 04:00 wall.
+
+        A 402 park expires at the next local 04:00. If a credits refresh at
+        that point still shows zero, the account must not be handed out just
+        to fail with 402 again: re-park it until the following 04:00. A
+        non-empty refresh already cleared the park in revive_balance_cooldown.
+        """
+        now = time.time() if now is None else now
+        with self._throttle_lock:
+            until = float(self.balance_until or 0.0)
+        if not until or until > now:
+            return False
+        credits = self.credits if isinstance(self.credits, dict) else {}
+        try:
+            remain = float(credits.get("remain") or 0)
+        except (TypeError, ValueError):
+            remain = 0.0
+        if remain > 0:
+            return False
+        with self._throttle_lock:
+            if self.balance_until and self.balance_until <= now:
+                self.balance_until = next_local_4am(now)
+                return True
+        return False
 
     def note_soft_rate(self, message):
         """Account-level rate limit: soft cooldown with exponential backoff."""
@@ -4616,9 +4658,15 @@ class CreditsRefresher(threading.Thread):
     calls", not as a free change.
     """
 
-    def __init__(self, pool, interval_seconds=1800, warm_start=None, warm_gap=2.0):
+    def __init__(self, pool, interval_seconds=None, warm_start=None, warm_gap=2.0):
         super().__init__(daemon=True, name="credits-refresher")
         self.pool = pool
+        if interval_seconds is None:
+            raw_iv = (os.environ.get("WB_CREDITS_REFRESH_INTERVAL_S") or "").strip()
+            try:
+                interval_seconds = float(raw_iv) if raw_iv else 300.0
+            except ValueError:
+                interval_seconds = 300.0
         self.interval_seconds = max(60.0, float(interval_seconds))
         # 启动后第一轮刷全部账号，而不是只刷一个。余额是调度与保留线的输入，
         # 而重启时内存里只有磁盘上那份可能几小时前的快照；只刷一个账号意味着
@@ -4635,6 +4683,7 @@ class CreditsRefresher(threading.Thread):
         self._stop_event = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
+        self._sweep_lock = threading.Lock()
         self._parked = {}          # uid -> epoch until which we skip it
         self._failed_cooldown = 6 * 3600.0
 
@@ -4678,6 +4727,12 @@ class CreditsRefresher(threading.Thread):
             if not account.enabled or not account.access_token:
                 continue
             if self._parked.get(account.uid, 0) > now:
+                continue
+            # A 402 balance park is not worth polling on the normal TTL: it
+            # waits for the local 04:00 wall. _refresh_due_balance_parks()
+            # refreshes it when that wall is reached, and sweep() handles the
+            # on-demand "no ready account" probe.
+            if float(getattr(account, "balance_until", 0.0) or 0.0) > now:
                 continue
             credits = account.credits
             updated = credits.get("updated_at") if isinstance(credits, dict) else None
@@ -4760,6 +4815,55 @@ class CreditsRefresher(threading.Thread):
         self.log("启动预热：已刷新 %d/%d 个账号" % (done, len(accounts)))
         return done
 
+    def sweep(self, accounts=None, only_parked=False, now=None):
+        """Force-refresh a chosen list of accounts (or the whole pool), paced.
+
+        Used when the pool has no ready account (a daily reset may have
+        refilled balances) and when a 402 park reaches its 04:00 wall. Runs
+        under its own lock so a scheduled tick and an on-demand sweep cannot
+        hit the same billing endpoint twice.
+        """
+        with self._sweep_lock:
+            if accounts is None:
+                with self.pool._lock:
+                    accounts = list(self.pool.accounts)
+            accounts = [a for a in accounts
+                        if a is not None and a.enabled and a.access_token]
+            if only_parked:
+                accounts = [a for a in accounts
+                            if float(getattr(a, "balance_until", 0.0) or 0.0) > 0]
+            done = 0
+            for index, account in enumerate(accounts):
+                if self._stop_event.is_set():
+                    break
+                if index and self.warm_gap > 0:
+                    if self._stop_event.wait(timeout=self.warm_gap):
+                        break
+                if self._stop_event.is_set():
+                    break
+                self._parked.pop(account.uid, None)
+                self._refresh_account(account, now=now)
+                done += 1
+            if done:
+                self.log("sweep: đã làm mới %d/%d tài khoản" % (done, len(accounts)))
+            return done
+
+    def _refresh_due_balance_parks(self, now=None):
+        """Refresh accounts whose 402 park has reached the 04:00 wall.
+
+        A refresh that shows credits again lifts the park in
+        fetch_credits(); one that still shows zero re-parks until the next
+        04:00 (see _repark_empty_balance_if_due).
+        """
+        now = time.time() if now is None else now
+        with self.pool._lock:
+            due = [a for a in self.pool.accounts
+                   if a.enabled and a.access_token
+                   and 0 < float(getattr(a, "balance_until", 0.0) or 0.0) <= now + 60.0]
+        if due:
+            self.sweep(due, now=now)
+        return len(due)
+
     #: 启动后第一次 tick 的等待时间。
     #:
     #: 用短等待而不是「立刻刷」：`refresh_once()` 会同步打上游计费接口
@@ -4795,6 +4899,7 @@ class CreditsRefresher(threading.Thread):
                 else:
                     warmed = True
                     self.refresh_once()
+                self._refresh_due_balance_parks()
             except Exception as exc:
                 self.last_error = str(exc)
                 self.log("刷新循环异常: %s" % exc)
@@ -4812,14 +4917,14 @@ class CreditsRefresher(threading.Thread):
 # 和账号凭证放在同一个目录、但本身不是账号的文件。跳过它们，免得每次启动
 # 都被当成「损坏的账号」解析并打一条 error 日志（settings.json 是面板设置，
 # active_realm.json 是区域开关）。
-NON_ACCOUNT_FILES = ("settings.json", "active_realm.json")
+NON_ACCOUNT_FILES = ("settings.json", "active_realm.json", "ref_usage.json")
 
 
 # 和账号凭证放在同一个目录、但本身不是账号的文件。跳过它们，免得每次启动
 # 都被当成「损坏的账号」解析并打一条 error 日志（settings.json 是面板设置，
 # active_realm.json 是区域开关，model_windows.json 是额度窗口记录，
 # quota_scan.json 是主动额度查询记录）。
-NON_ACCOUNT_FILES = ("settings.json", "active_realm.json", "model_windows.json", "quota_scan.json")
+NON_ACCOUNT_FILES = ("settings.json", "active_realm.json", "model_windows.json", "quota_scan.json", "ref_usage.json")
 
 
 class AccountPool(object):

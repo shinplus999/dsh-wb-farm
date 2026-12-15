@@ -69,11 +69,11 @@ async def fill_any(page: Page, selectors: Iterable[str], value: str, timeout_ms:
         return False
 
 
-async def body_text(page: Page, limit: int = 4000) -> str:
+async def body_text(page: Page, limit: int = 4000, timeout: float = 4.0) -> str:
     try:
         txt = await asyncio.wait_for(
             page.evaluate("() => document.body ? document.body.innerText : ''"),
-            timeout=8.0,
+            timeout=timeout,
         )
         return (txt or "")[:limit]
     except Exception:  # noqa: BLE001

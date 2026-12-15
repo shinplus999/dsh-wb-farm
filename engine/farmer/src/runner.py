@@ -197,7 +197,7 @@ class Runner:
             await wb.handle_invite_applied()
 
             # 2) nếu đã đăng nhập sẵn -> vào app luôn
-            kc = await wb.wait_keycloak(45)
+            kc = await wb.wait_keycloak(30)
             if kc is None:
                 if await wb.detect_risk_block():
                     shot = await self._shot(page, acc.email, "risk-before-google")
@@ -252,7 +252,7 @@ class Runner:
                     return "FAIL_GOOGLE_AUTH", str(exc)[:200], shot
 
                 # 5) quay lại app
-                returned = await wb.wait_app_return(150)
+                returned = await wb.wait_app_return(60)
                 if not returned:
                     shot = await self._shot(page, acc.email, "no-app-return")
                     if await wb.detect_risk_block():
@@ -275,8 +275,15 @@ class Runner:
                         return "FAIL_RISK_RESTRICTED", detail, shot
                     return "FAIL_SIGNUP", detail, shot
 
+            # 6b) chọn khu vực đăng ký nếu chưa (areaInfoComplete) — thiếu bước
+            # này backend không cấp welcome 250 + Free Plan 100 credit.
+            try:
+                await wb.ensure_region_complete()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"[{acc.email}] region: {type(exc).__name__}: {exc}")
+
             # 7) vào app
-            if not await wb.open_app(90):
+            if not await wb.open_app(45):
                 shot = await self._shot(page, acc.email, "no-app")
                 return "FAIL_SELECTOR", f"không vào được /app, url={page.url[:90]}", shot
 

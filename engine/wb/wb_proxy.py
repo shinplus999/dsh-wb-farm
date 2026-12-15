@@ -7761,6 +7761,7 @@ def pinned_account():
 SCHEDULER = None
 PRICING = None
 CREDITS_REFRESHER = None
+AUTORENEWER = None
 
 # ------------------------------------------------- 全量刷积分的并发与节奏护栏
 # 「一键刷新积分」与账号页的自动补快照都会打这条全扫路径：不带 uid/realm 时它对
@@ -31055,7 +31056,21 @@ class Handler(BaseHTTPRequestHandler):
         for account in targets:
             if account is None:
                 continue
-            ok = account.refresh()
+            try:
+                token_ok = account.refresh()
+            except Exception:
+                token_ok = False
+            # Plugin cũ (trước khi sửa refreshCredits) gọi route này để "làm mới
+            # credit" — trước đây nó chỉ gia hạn token, không hề lấy số credit
+            # mới. Kèm fetch_credits() để nút refresh trong panel có tác dụng
+            # ngay cả khi tiến trình DSH chưa nạp lại JS.
+            credits_ok = False
+            try:
+                cres = account.fetch_credits()
+                credits_ok = bool(isinstance(cres, dict) and cres.get("ok"))
+            except Exception:
+                credits_ok = False
+            ok = bool(token_ok or credits_ok)
             account.save(ACCOUNTS_DIR)
             results.append({"uid": account.uid, "ok": ok, "error": account.last_error})
         return self._json_panel(200, {"results": results})
@@ -33426,6 +33441,19 @@ def _bootstrap_runtime(args):
     global CREDITS_REFRESHER
     CREDITS_REFRESHER = wb_accounts.CreditsRefresher(POOL)
     CREDITS_REFRESHER.start()
+    # Tự đăng ký acc mới khi credit dưới ngưỡng: trước đây cờ autoRenew chỉ
+    # được ghi vào autorenew.json mà không có tiến trình nào gọi renew.
+    global AUTORENEWER
+    try:
+        import wb_autorenew
+        AUTORENEWER = wb_autorenew.AutoRenewer(
+            POOL, lambda: CURRENT_REALM, ACCOUNTS_DIR, log,
+            credits_refresher=CREDITS_REFRESHER)
+        AUTORENEWER.start()
+        log("autorenewer started (enabled=%s)" % bool(
+            (wb_autorenew.load_settings() or {}).get("enabled", True)))
+    except Exception as exc:
+        log("autorenewer start failed: %s" % exc)
     global UPDATES
     # Release discovery only: the checker asks GitHub what the newest stable
     # release is and reports it. It never downloads, replaces or restarts

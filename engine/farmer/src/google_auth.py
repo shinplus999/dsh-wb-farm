@@ -53,17 +53,25 @@ CHOOSER_OTHER = [
 CONSENT_BUTTONS = [
     'button:has-text("Continue")',
     'button:has-text("Tiếp tục")',
+    'button:has-text("继续")',
+    'button:has-text("繼續")',
     'button:has-text("Allow")',
     'button:has-text("Cho phép")',
+    'button:has-text("允许")',
+    'button:has-text("允許")',
     'button:has-text("I understand")',
     'button:has-text("Tôi hiểu")',
+    'button:has-text("我了解")',
     'button:has-text("Accept")',
     'button:has-text("Chấp nhận")',
+    'button:has-text("同意")',
     'input[type="submit"][value*="understand" i]',
     'input[type="submit"][value*="hiểu" i]',
     'div[role="button"]:has-text("Continue")',
     'div[role="button"]:has-text("Tiếp tục")',
+    'div[role="button"]:has-text("继续")',
     'span:has-text("Continue")',
+    'span:has-text("继续")',
 ]
 BLOCK_MARKERS = [
     "this browser or app may not be secure",
@@ -206,6 +214,7 @@ async def login(
     last_consent_url = ""
     last_stage = ""
     stuck = 0
+    stage_since = loop.time()
 
     while loop.time() < deadline:
         if not await on_google(page):
@@ -249,6 +258,7 @@ async def login(
                     await asyncio.sleep(wait_s)
                 totp_retry_ready = True
                 stuck = 0
+                stage_since = loop.time()
                 continue
 
         # 0a) account chooser (chỉ chạy khi thật sự ở màn chọn tài khoản, tránh bấm nhầm email badge ở màn consent/challenge)
@@ -503,13 +513,18 @@ async def login(
                 raise GoogleChallenge(f"Google yêu cầu xác minh: {challenge}")
 
         stage = f"email={email_done} pass={pass_done} totp={totp_attempts} url={page.url}"
+        now_loop = loop.time()
         if stage == last_stage:
             stuck += 1
         else:
             stuck = 0
             last_stage = stage
-        if stuck >= 25 or (totp_attempts >= 2 and stuck >= 5):
-            raise GoogleAuthFailed(f"kẹt ở bước: {stage}")
+            stage_since = now_loop
+        stuck_s = now_loop - stage_since
+        # Chặn theo thời gian thực: nếu body_text timeout 4s/lần thì đếm 25 vòng
+        # sẽ mất ~100s; 15s là đủ để kết luận kẹt và nhường cho attempt sau.
+        if stuck >= 25 or stuck_s >= 15.0 or (totp_attempts >= 2 and (stuck >= 5 or stuck_s >= 3.0)):
+            raise GoogleAuthFailed(f"kẹt ở bước {stuck_s:.0f}s: {stage}")
         await asyncio.sleep(0.25)
 
     raise GoogleAuthFailed(f"timeout đăng nhập Google (url={page.url})")

@@ -35,14 +35,19 @@ import time
 import urllib.error
 import urllib.request
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_DIR = os.path.join(HERE, "accounts")
 SETTINGS = os.path.join(ACCOUNTS_DIR, "autorenew.json")
-HUB = "http://127.0.0.1:8788"
+HUB = os.environ.get("WB_HUB_URL") or "http://127.0.0.1:8788"
+LOCK_FILE = os.path.join(ACCOUNTS_DIR, ".autorenew.lock")
 META = {"settings.json", "model.json", "active_realm.json", "model_windows.json",
-        "autorenew.json"}
+        "autorenew.json", "ref_usage.json"}
 
 DEFAULTS = {
     "enabled": True,
@@ -57,6 +62,7 @@ DEFAULTS = {
     "max_attempts": 3,
     "login_timeout_s": 300,
     "poll_interval_s": 1,
+    "ref_max_uses": 5,
 }
 
 
@@ -116,15 +122,16 @@ def usable(rows: list[dict]) -> list[dict]:
             and r["restricted_until"] <= now]
 
 
-def best_credit(rows: list[dict]) -> float:
+def total_credit(rows: list[dict]) -> float:
+    """Tổng credit của tất cả acc đang bật (không bị ban)."""
     u = usable(rows)
-    return max((r["remain"] for r in u), default=0.0)
+    return sum(r["remain"] for r in u)
 
 
 def below_threshold(cfg: dict) -> tuple[bool, float]:
     rows = account_rows()
-    top = best_credit(rows)
-    return top < float(cfg.get("min_credits") or 0), top
+    total = total_credit(rows)
+    return total < float(cfg.get("min_credits") or 0), total
 
 
 # -------------------------------------------------------------------- HTTP
@@ -188,6 +195,201 @@ def live_credits(token: str) -> list[dict]:
     return out
 
 
+# ------------------------------------------------------- ref code rotation
+# Mỗi acc cũ status ON có 1 invite code riêng (WorkBuddy invitation v2).
+# Dùng code của acc hiện tại tối đa `ref_max_uses` lần (mặc định 5), hết thì
+# chuyển sang acc kế tiếp. Lượt chỉ được tính khi signup OK và ref gắn thành công.
+REF_API_PATH = "/activity/workbuddy/invitation/v2/my-code"
+DEFAULT_REF_MAX_USES = 5
+
+
+def _ref_usage_path() -> str:
+    return os.path.join(ACCOUNTS_DIR, "ref_usage.json")
+
+
+def _load_ref_state() -> dict:
+    path = _ref_usage_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            if not isinstance(data.get("accounts"), dict):
+                data["accounts"] = {}
+            return data
+    except Exception:
+        pass
+    return {"accounts": {}}
+
+
+def _save_ref_state(state: dict) -> None:
+    path = _ref_usage_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ref] không ghi được {path}: {exc}", flush=True)
+
+
+def _ref_accounts() -> list[dict]:
+    """Acc cũ status ON (enabled, không bị ban/revoke) để lấy invite code."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(ACCOUNTS_DIR, "*.json"))):
+        name = os.path.basename(path)
+        if name in META or name.startswith("_"):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not d.get("uid"):
+            continue
+        if not d.get("enabled", True):
+            continue
+        if d.get("accountBanned") or d.get("refreshRevoked"):
+            continue
+        if d.get("apiKey") or d.get("source") == "api-key":
+            continue
+        if not (d.get("accessToken") or d.get("refreshToken")):
+            continue
+        d["_path"] = path
+        out.append(d)
+    out.sort(key=lambda d: (float(d.get("addedAt") or 0), str(d.get("uid"))))
+    return out
+
+
+def _realm_origin(acc: dict) -> str:
+    return "https://www.workbuddy.cn" if acc.get("realm") == "cn" else "https://www.workbuddy.ai"
+
+
+def _fetch_invite_code_raw(acc: dict) -> str:
+    tok = str(acc.get("accessToken") or "").strip()
+    if not tok:
+        return ""
+    origin = _realm_origin(acc)
+    req = urllib.request.Request(
+        origin + REF_API_PATH,
+        headers={
+            "Authorization": "Bearer " + tok,
+            "Accept": "application/json, text/plain, */*",
+            "x-client-platform": "web",
+            "Origin": origin,
+            "Referer": origin + "/events/invite/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise PermissionError(f"HTTP {exc.code}") from None
+        return ""
+    except Exception:
+        return ""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict) or data.get("code") != 0:
+        return ""
+    return str((data.get("data") or {}).get("invite_code") or "").strip()
+
+
+def fetch_invite_code(acc: dict, panel_token: str = "") -> str:
+    """Lấy invite code của acc; nếu token hết hạn thì nhờ hub refresh rồi thử lại."""
+    try:
+        code = _fetch_invite_code_raw(acc)
+        if code:
+            return code
+    except PermissionError:
+        pass
+    uid = str(acc.get("uid") or "").strip()
+    path = str(acc.get("_path") or "").strip()
+    if panel_token and uid and path:
+        try:
+            _request("/accounts/refresh", json.dumps({"uid": uid}).encode(), "POST", token=panel_token)
+        except Exception:
+            pass
+        try:
+            with open(path, encoding="utf-8") as fh:
+                fresh = json.load(fh)
+            if isinstance(fresh, dict):
+                fresh["_path"] = path
+                return _fetch_invite_code_raw(fresh)
+        except PermissionError:
+            return ""
+        except Exception:
+            return ""
+    return ""
+
+
+def choose_ref(cfg: dict, panel_token: str = "") -> tuple[str, str, str]:
+    """Chọn (uid, code, ref_link) kế tiếp theo vòng xoay acc cũ status ON.
+
+    Giữ nguyên acc hiện tại tới khi đủ `ref_max_uses` lượt rồi mới sang acc
+    kế tiếp (theo thứ tự addedAt). Trả ("", "", "") nếu không còn acc nào
+    dưới hạn mức hoặc không lấy được invite code -> nơi gọi fallback ref tĩnh.
+    """
+    try:
+        max_uses = max(1, int(cfg.get("ref_max_uses") or DEFAULT_REF_MAX_USES))
+    except (TypeError, ValueError):
+        max_uses = DEFAULT_REF_MAX_USES
+    accs = _ref_accounts()
+    if not accs:
+        return "", "", ""
+    by_uid = {str(a.get("uid")): a for a in accs}
+    order = [str(a.get("uid")) for a in accs]
+    state = _load_ref_state()
+    entries = state["accounts"]
+    current = str(state.get("current_uid") or "")
+    candidates = []
+    if current in by_uid:
+        candidates.append(current)
+    if current in order:
+        idx = order.index(current)
+        candidates += order[idx + 1:] + order[:idx]
+    else:
+        candidates += order
+    for uid in candidates:
+        ent = entries.get(uid) if isinstance(entries.get(uid), dict) else {}
+        used = int(ent.get("uses") or 0)
+        if used >= max_uses:
+            continue
+        code = str(ent.get("code") or "").strip()
+        acc = by_uid[uid]
+        if not code:
+            code = fetch_invite_code(acc, panel_token)
+            if not code:
+                continue
+            ent = dict(ent, code=code, nickname=acc.get("nickname") or ent.get("nickname") or "")
+            entries[uid] = ent
+        state["current_uid"] = uid
+        _save_ref_state(state)
+        return uid, code, "https://workbuddy.ai/invite?code=" + code
+    return "", "", ""
+
+
+def mark_ref_used(uid: str, code: str = "") -> int:
+    """Tăng lượt dùng ref của uid (chỉ gọi sau khi signup OK + ref gắn)."""
+    if not uid:
+        return 0
+    state = _load_ref_state()
+    entries = state["accounts"]
+    ent = entries.get(uid) if isinstance(entries.get(uid), dict) else {}
+    if code and not ent.get("code"):
+        ent["code"] = code
+    ent["uses"] = int(ent.get("uses") or 0) + 1
+    ent["last_used_at"] = time.time()
+    entries[uid] = ent
+    state["current_uid"] = uid
+    _save_ref_state(state)
+    return ent["uses"]
+
+
 # --------------------------------------------------------------- đăng ký acc
 def write_account_file(path: str, email: str, password: str, totp: str, link: str = "") -> str:
     """Ghi file account cho tool farm. Có link -> dùng cho login-url."""
@@ -207,10 +409,12 @@ def farmer_command(cfg: dict, login_url: str, email: str, password: str, totp: s
             "--email", email]
 
 
-def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str = "", link: str = "") -> tuple[bool, str]:
+def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str = "", link: str = "",
+               ref_link: str = "") -> tuple[bool, str]:
     """Bước 1: tạo account qua LINK REF + active bằng chat model Max.
 
-    Dùng chính lệnh `run` của tool farm (đã có ref link trong config.yaml).
+    Dùng chính lệnh `run` của tool farm; ``ref_link`` (nếu có) được truyền
+    bằng ``--ref`` để xoay vòng ref code của từng acc cũ.
     """
     acc_file = os.path.join(cfg["farmer_dir"], cfg.get("farmer_signup_accounts") or "data/accounts_auto.txt")
     write_account_file(acc_file, email, password, totp, link)
@@ -247,11 +451,19 @@ def ref_signup(cfg: dict, email: str, password: str, totp: str, cookie_b64: str 
     cmd = [cfg["farmer_python"], "-m", "src.main", "run",
            "--accounts", cfg.get("farmer_signup_accounts") or "data/accounts_auto.txt",
            "--limit", "1"]
+    if ref_link:
+        cmd += ["--ref", ref_link]
     print("[renew] bước 1: ref signup + chat Max ...")
     proc = _run_stream(cmd, cfg["farmer_dir"], int(cfg.get("signup_timeout_s") or 420))
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()
     lines = out.splitlines()
     tail_lines = lines[-12:]
+    # Giữ dòng xác nhận ref gắn OK để renew biết có tính lượt ref hay không.
+    if any("ref gắn OK" in ln for ln in lines) and not any("ref gắn OK" in ln for ln in tail_lines):
+        for ln in reversed(lines):
+            if "ref gắn OK" in ln:
+                tail_lines.insert(0, ln)
+                break
     fail_code = extract_failure_status(out)
     if fail_code and not extract_failure_status("\n".join(tail_lines)):
         for ln in reversed(lines):
@@ -555,13 +767,51 @@ def run_farmer(cfg: dict, login_url: str, email: str, password: str, totp: str) 
     return ok, "\n".join(tail)
 
 
+def _acquire_renew_lock(max_age: float = 2400.0) -> bool:
+    """One renew at a time (manual button + background thread can overlap)."""
+    try:
+        fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii", "ignore"))
+        finally:
+            os.close(fd)
+        return True
+    except FileExistsError:
+        try:
+            if time.time() - os.path.getmtime(LOCK_FILE) > max_age:
+                os.remove(LOCK_FILE)
+                return _acquire_renew_lock(max_age)
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return True  # không tạo được lock -> không chặn renew
+
+
+def _release_renew_lock() -> None:
+    try:
+        os.remove(LOCK_FILE)
+    except OSError:
+        pass
+
+
 def renew(cfg: dict, password: str, dry: bool = False, force: bool = False) -> int:
+    if not _acquire_renew_lock():
+        print("[renew] đang có tiến trình renew khác chạy -> bỏ qua")
+        return 0
+    try:
+        return _renew_locked(cfg, password, dry=dry, force=force)
+    finally:
+        _release_renew_lock()
+
+
+def _renew_locked(cfg: dict, password: str, dry: bool = False, force: bool = False) -> int:
     # force = người dùng bấm nút "Đăng ký acc mới": bỏ qua mọi guard về credit
     if not force and not cfg.get("enabled", True):
         print("[renew] đang tắt (autorenew.json: enabled=false)")
         return 0
     under, top = below_threshold(cfg)
-    print(f"[renew] credit cao nhất: {top:.2f} | ngưỡng: {cfg['min_credits']}"
+    print(f"[renew] tổng credit: {top:.2f} | ngưỡng: {cfg['min_credits']}"
           + (" | FORCE" if force else ""))
     if not force and not under:
         print("[renew] còn tiền, không cần đăng ký")
@@ -580,15 +830,34 @@ def renew(cfg: dict, password: str, dry: bool = False, force: bool = False) -> i
     # đọc credit tươi từ hub trước khi quyết định
     live = live_credits(token)
     if live and not force:
-        top_live = max((r["remain"] for r in live if r["enabled"] and not r["banned"]), default=0.0)
-        print(f"[renew] credit live từ hub: {top_live:.2f}")
+        top_live = sum(r["remain"] for r in live if r["enabled"] and not r["banned"])
+        print(f"[renew] tổng credit live từ hub: {top_live:.2f}")
         if top_live >= float(cfg.get("min_credits") or 0):
             print("[renew] hub báo vẫn còn tiền, huỷ renew")
             return 0
 
     # BƯỚC 1: tạo account qua link ref + active bằng chat Max (trên web)
-    ok_signup, signup_tail = ref_signup(cfg, email, gmail_pass, totp, cookie_b64, link)
+    ref_uid, ref_code, ref_link = "", "", ""
+    try:
+        ref_uid, ref_code, ref_link = choose_ref(cfg, token)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[renew] chọn ref code lỗi: {type(exc).__name__}: {exc}", flush=True)
+    try:
+        max_ref_uses = int(cfg.get("ref_max_uses") or DEFAULT_REF_MAX_USES)
+    except (TypeError, ValueError):
+        max_ref_uses = DEFAULT_REF_MAX_USES
+    if ref_code:
+        print(f"[renew] dùng ref code {ref_code} của acc {ref_uid[:8]} "
+              f"(tối đa {max_ref_uses} lần/acc)", flush=True)
+    else:
+        print("[renew] không có ref code từ acc cũ status ON -> dùng ref tĩnh trong config.yaml", flush=True)
+    ok_signup, signup_tail = ref_signup(cfg, email, gmail_pass, totp, cookie_b64, link, ref_link)
     if ok_signup:
+        if ref_uid and "ref gắn OK" in signup_tail:
+            uses = mark_ref_used(ref_uid, ref_code)
+            print(f"[renew] đã tính ref {ref_code} cho acc {ref_uid[:8]}: {uses}/{max_ref_uses} lần", flush=True)
+        elif ref_uid:
+            print(f"[renew] signup OK nhưng ref {ref_code} không gắn -> không tính lượt", flush=True)
         consume_pool_line(cfg, email, link)
         print(f"[renew] đã bỏ {email} khỏi pool (không dùng lại)")
     else:
@@ -658,7 +927,7 @@ def cmd_status(_a, cfg) -> int:
         print(f"{r['nickname'][:33]:<34}{r['remain']:>9.2f}{r['size']:>9.2f}  "
               f"{str(r['enabled']):<8}{str(r['banned']):<7}{r['file'][:8]}")
     under, top = below_threshold(cfg)
-    print(f"\ncao nhất: {top:.2f} credit | ngưỡng: {cfg['min_credits']} | "
+    print(f"\ntổng: {top:.2f} credit | ngưỡng: {cfg['min_credits']} | "
           f"{'DƯỚI NGƯỠNG' if under else 'ok'}")
     return 0
 
@@ -679,11 +948,190 @@ def cmd_watch(a, cfg) -> int:
     print(f"[watch] mỗi {interval}s kiểm tra credit (Ctrl+C để dừng)")
     while True:
         under, top = below_threshold(cfg)
-        print(f"[watch] {time.strftime('%H:%M:%S')} cao nhất {top:.2f} / {cfg['min_credits']}")
+        print(f"[watch] {time.strftime('%H:%M:%S')} tổng {top:.2f} / {cfg['min_credits']}")
         if under:
             rc = renew(cfg, panel_password(cfg, a.panel_password), dry=a.dry)
             print(f"[watch] renew rc={rc}")
         time.sleep(interval)
+
+
+class AutoRenewer(threading.Thread):
+    """Background thread chạy trong hub: tự gọi ``renew`` khi credit dưới ngưỡng.
+
+    Trước đây ``autorenew.json: enabled`` chỉ là cờ cấu hình — không có tiến
+    trình nào gọi ``wb_autorenew.py renew`` nên tool không bao giờ tự đăng ký
+    khi credit cạn. Thread này đọc lại cấu hình mỗi vòng, chỉ mua mail khi
+    thực sự cần (tổng credit các acc đang bật < min_credits), và thử làm mới
+    các account đang bị 余额保护 trước để không mua thừa khi credit ngày mới
+    đã về.
+    """
+
+    def __init__(self, pool, realm_getter, accounts_dir, log=None, credits_refresher=None):
+        super().__init__(daemon=True, name="wb-autorenew")
+        self.pool = pool
+        self.realm_getter = realm_getter or (lambda: "intl")
+        self.accounts_dir = accounts_dir
+        self.log_fn = log or (lambda msg: None)
+        self.credits_refresher = credits_refresher
+        self._stop_event = threading.Event()
+        self._proc = None
+        self._log_fh = None
+        self._log_path = os.path.join(accounts_dir, "autorenew_run.log")
+        self._next_allowed = 0.0
+        self._last_probe = 0.0
+        self._settings_path = os.path.join(accounts_dir, "autorenew.json")
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _cfg(self) -> dict:
+        try:
+            with open(self._settings_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _stats(self):
+        realm = self.realm_getter() or "intl"
+        with self.pool._lock:
+            accounts = [a for a in self.pool.accounts if getattr(a, "realm", "") == realm]
+        enabled = [a for a in accounts if a.enabled and not a.account_banned]
+        total = 0.0
+        for acc in enabled:
+            credits = acc.credits if isinstance(acc.credits, dict) else {}
+            try:
+                remain = float(credits.get("remain") or 0)
+            except (TypeError, ValueError):
+                remain = 0.0
+            total += remain
+        try:
+            ready = self.pool.count_ready(realm=realm, refresh=False)
+        except Exception:
+            ready = 0
+        return total, ready, len(enabled), realm
+
+    def _tail_log(self, n=12) -> str:
+        try:
+            with open(self._log_path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+            return "\n".join(lines[-n:])
+        except Exception:
+            return ""
+
+    def _close_log(self):
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+    def _tick(self):
+        if self._proc is not None:
+            rc = self._proc.poll()
+            if rc is None:
+                return
+            self._proc = None
+            self._close_log()
+            cfg = self._cfg()
+            tail = self._tail_log()
+            self.log_fn("[autorenew] renew xong rc=%s\n%s" % (rc, tail))
+            try:
+                wait = float(cfg.get("retry_cooldown_s") or 300) if rc == 0 \
+                    else float(cfg.get("fail_cooldown_s") or 900)
+            except (TypeError, ValueError):
+                wait = 300.0 if rc == 0 else 900.0
+            self._next_allowed = time.time() + max(30.0, wait)
+            return
+
+        cfg = self._cfg()
+        if not cfg.get("enabled", True):
+            return
+        if time.time() < self._next_allowed:
+            return
+
+        try:
+            min_credits = float(cfg.get("min_credits") or 0)
+        except (TypeError, ValueError):
+            min_credits = 0.0
+        total, ready, enabled_n, realm = self._stats()
+
+        # Trước khi mua acc: nếu không còn acc nào sẵn sàng (hoặc có acc bị
+        # 余额保护 sắp tới 04:00), làm mới credit các acc đang park — credit
+        # ngày mới có thể đã về và tự mở khoá mà không cần đăng ký thêm.
+        with self.pool._lock:
+            parked = [a for a in self.pool.accounts
+                      if a.realm == realm and a.enabled and not a.account_banned
+                      and float(getattr(a, "balance_until", 0.0) or 0.0) > 0]
+        try:
+            probe_interval = float(cfg.get("probe_interval_s") or 120)
+        except (TypeError, ValueError):
+            probe_interval = 120.0
+        now = time.time()
+        if (parked and self.credits_refresher is not None
+                and (ready == 0 or any(float(a.balance_until) <= now + 300 for a in parked))
+                and now - self._last_probe >= max(30.0, probe_interval)):
+            self._last_probe = now
+            self.credits_refresher.sweep(parked)
+            total, ready, enabled_n, realm = self._stats()
+
+        if enabled_n == 0:
+            need = min_credits > 0
+        else:
+            need = total < min_credits
+        if not need:
+            return
+        self._start_renew(total, min_credits, ready, realm)
+
+    def _start_renew(self, total, min_credits, ready, realm):
+        script = os.path.join(HERE, "wb_autorenew.py")
+        if not os.path.exists(script):
+            return
+        cfg = self._cfg()
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                   PYTHONUNBUFFERED="1")
+        pwd = str(cfg.get("panel_password") or os.environ.get("WB_PANEL_PASSWORD") or "").strip()
+        if pwd:
+            env["WB_PANEL_PASSWORD"] = pwd
+        try:
+            self._log_fh = open(self._log_path, "a", encoding="utf-8")
+            self._log_fh.write(
+                "\n=== auto renew %s | total=%.2f < %.2f | ready=%d | realm=%s ===\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), total, min_credits, ready, realm))
+            self._log_fh.flush()
+        except Exception:
+            self._close_log()
+        kwargs = dict(cwd=HERE, env=env, stdin=subprocess.DEVNULL)
+        if self._log_fh is not None:
+            kwargs.update(stdout=self._log_fh, stderr=subprocess.STDOUT)
+        else:
+            kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._proc = subprocess.Popen([sys.executable, script, "renew"], **kwargs)
+        except Exception as exc:
+            self.log_fn("[autorenew] không chạy được wb_autorenew.py: %s" % exc)
+            self._close_log()
+            self._next_allowed = time.time() + 300.0
+            return
+        self.log_fn("[autorenew] bắt đầu đăng ký acc mới (total=%.2f < %.2f, ready=%d)"
+                    % (total, min_credits, ready))
+
+    def run(self):
+        if self._stop_event.wait(15.0):
+            return
+        while not self._stop_event.is_set():
+            try:
+                self._tick()
+            except Exception as exc:
+                self.log_fn("[autorenew] lỗi vòng lặp: %s" % exc)
+            try:
+                interval = float(self._cfg().get("watch_interval_s") or 30)
+            except (TypeError, ValueError):
+                interval = 30.0
+            self._stop_event.wait(max(10.0, interval))
 
 
 def main() -> int:

@@ -83,7 +83,7 @@ async function callApi(op, extra = {}) {
   ok(r.json?.ok === true, 'hub phản hồi ok', r.json?.error ? '| ' + r.json.error : '')
   if (r.json?.ok) {
     ok(Array.isArray(r.json.accounts), 'có mảng accounts', `(${r.json.accounts.length} acc)`)
-    ok(typeof r.json.best === 'number', 'có best credit', String(r.json.best))
+    ok(typeof r.json.total === 'number' && typeof r.json.best === 'number', 'có tổng credit', String(r.json.total))
     for (const a of r.json.accounts) {
       console.log(`       · ${a.nickname} — ${a.remain ?? '?'} credit [${a.enabled ? 'on' : 'off'}]`)
     }

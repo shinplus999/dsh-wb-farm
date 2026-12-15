@@ -180,16 +180,34 @@ class WorkBuddy:
     async def wait_keycloak(self, timeout_s: int = 120) -> Optional[Frame]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
+        started = loop.time()
+        last_risk = 0.0
         while loop.time() < deadline:
             # Profile đã đăng nhập sẵn: trang nhảy thẳng vào /app (không còn /login)
             # -> không có iframe Keycloak, khỏi chờ đủ timeout_s.
             cur = self.page.url or ""
             if "workbuddy.ai" in cur and "/login" not in cur and "/invite" not in cur:
                 return None
+            # Trang /invite không render iframe Keycloak sau 12s -> profile đã có
+            # session WorkBuddy (lần trước vào thẳng /app được), khỏi chờ 45s.
+            if "/invite" in cur and loop.time() - started >= 12.0:
+                has_iframe = False
+                for fr in self.page.frames:
+                    try:
+                        if not fr.is_detached() and "openid-connect/auth" in (fr.url or ""):
+                            has_iframe = True
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if not has_iframe:
+                    self.log.info("[wb] /invite không có iframe Keycloak sau 12s -> coi như đã đăng nhập")
+                    return None
             # ưu tiên phát hiện chặn: nếu Keycloak session cũ resume thẳng vào
             # first-broker-login thì không có form đăng nhập nào để bấm
-            if await self.detect_risk_block():
-                return None
+            if loop.time() - last_risk >= 1.0:
+                last_risk = loop.time()
+                if await self.detect_risk_block():
+                    return None
             for fr in self.page.frames:
                 if fr.is_detached():
                     continue
@@ -385,13 +403,36 @@ class WorkBuddy:
     async def wait_app_return(self, timeout_s: int = 120) -> bool:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
+        same_url = ""
+        same_since = loop.time()
+        last_risk = 0.0
         while loop.time() < deadline:
             url = self.page.url or ""
-            if "first-broker-login" in url or await self.detect_risk_block():
+            if "first-broker-login" in url:
                 return False
+            if loop.time() - last_risk >= 1.0:
+                last_risk = loop.time()
+                if await self.detect_risk_block():
+                    return False
             if self._is_app_return_url(url):
                 return True
-            await asyncio.sleep(0.3)
+            # Sau Google login, Keycloak có thể trả về /login?... rồi SPA mới đổi
+            # URL. Nếu đứng yên trên workbuddy.ai quá 8s thì coi như đã về app,
+            # khỏi chờ oan tới hết timeout (trước đây 150s).
+            try:
+                host = (urlparse(url).hostname or "").lower()
+            except Exception:  # noqa: BLE001
+                host = ""
+            if self._is_workbuddy_host(host):
+                if url != same_url:
+                    same_url, same_since = url, loop.time()
+                elif loop.time() - same_since >= 8.0:
+                    self.log.warning(f"[wb] wait_app_return: đứng ở {url[:90]} quá 8s -> coi như đã về app")
+                    return True
+            else:
+                same_url, same_since = "", loop.time()
+            await asyncio.sleep(0.25)
+        self.log.warning(f"[wb] wait_app_return hết {timeout_s}s, url={(self.page.url or '')[:110]}")
         return False
 
     # ------------------------------------------------------------- signup form
@@ -420,7 +461,137 @@ class WorkBuddy:
         await captcha_mod.inject_token(self.page, token)
         return True
 
+    REGION_SUBMIT_SELECTORS = (
+        '.page-region .cb-btn:has-text("Submit")',
+        '.page-region .cb-btn:has-text("提交")',
+        '.page-region .cb-btn',
+        'div.cb-btn:has-text("Submit")',
+        'div.cb-btn:has-text("提交")',
+        'button:has-text("Submit")',
+        'button:has-text("提交")',
+    )
+
+    async def complete_region_if_needed(self) -> bool:
+        """Trang /register/user/complete: chọn region mặc định rồi bấm Submit.
+
+        WorkBuddy không cấp gói welcome (250) + Free Plan (100) nếu tài khoản
+        chưa hoàn tất bước chọn khu vực đăng ký (areaInfoComplete=false).
+        Frontend mặc định chọn khu vực theo IP (thường là Singapore) và chỉ
+        cần bấm nút Submit của component cb-btn.
+        """
+        cur = self.page.url or ""
+        is_region = "/register/user/complete" in cur
+        if not is_region:
+            try:
+                txt = (await dom.body_text(self.page, 3000)).lower()
+                is_region = ("select registration region" in txt
+                             or "选择注册地区" in txt
+                             or "選擇註冊地區" in txt)
+            except Exception:  # noqa: BLE001
+                is_region = False
+        if not is_region:
+            return True
+        self.log.info("[wb] trang chọn region -> bấm Submit khu vực mặc định")
+        loc = await dom.first_visible(self.page, list(self.REGION_SUBMIT_SELECTORS), timeout_ms=5000)
+        if loc is None:
+            # Chưa có khu vực mặc định: mở dropdown TDesign và chọn item đầu tiên
+            # (Singapore/新加坡). Popup của TDesign render ở body, không nằm trong
+            # .page-region, nên tìm .t-select-option trên toàn trang.
+            try:
+                trig = await dom.first_visible(
+                    self.page,
+                    ['.page-region input', '.page-region .t-select-input',
+                     '.page-region .t-select', '.page-region [class*="select"]',
+                     '.page-region [role="combobox"]'],
+                    timeout_ms=4000)
+                if trig is not None:
+                    await trig.click()
+                    await asyncio.sleep(0.5)
+                    opts = self.page.locator('.t-select-option')
+                    count = await opts.count()
+                    picked = False
+                    for idx in range(min(count, 30)):
+                        opt = opts.nth(idx)
+                        try:
+                            if not await opt.is_visible():
+                                continue
+                            txt = (await opt.inner_text()).strip()
+                            if txt in ("Singapore", "新加坡") or not picked:
+                                await opt.click()
+                                picked = True
+                                if txt in ("Singapore", "新加坡"):
+                                    break
+                        except Exception:  # noqa: BLE001
+                            continue
+                    if not picked:
+                        await dom.click_any(self.page, [
+                            '.t-select-option:has-text("Singapore")',
+                            '.t-select-option:has-text("新加坡")',
+                            '.t-select-option',
+                        ], timeout_ms=3000)
+                    await asyncio.sleep(0.5)
+            except Exception:  # noqa: BLE001
+                pass
+            loc = await dom.first_visible(self.page, list(self.REGION_SUBMIT_SELECTORS), timeout_ms=6000)
+        if loc is None:
+            self.log.warning("[wb] không thấy nút Submit ở trang chọn region")
+            return False
+        try:
+            await loc.click(timeout=8000)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(f"[wb] bấm Submit region lỗi: {type(exc).__name__}")
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 20
+        while loop.time() < deadline:
+            await asyncio.sleep(0.3)
+            if "/register/user/complete" not in (self.page.url or ""):
+                self.log.info(f"[wb] đã xác nhận region -> {self.page.url[:90]}")
+                await asyncio.sleep(0.6)
+                return True
+        self.log.warning("[wb] bấm Submit region nhưng vẫn ở trang chọn region")
+        return False
+
+    async def ensure_region_complete(self) -> bool:
+        """Bảo đảm areaInfoComplete=true trước khi vào app/chat.
+
+        Nếu tài khoản đã hoàn tất, trang /register/user/complete sẽ tự
+        redirect đi nơi khác; nếu chưa, trang hiện form chọn khu vực và ta
+        bấm Submit mặc định. Không có bước này backend không cấp gói
+        welcome 250 + Free Plan 100 credit.
+        """
+        if not await self.complete_region_if_needed():
+            return False
+        cur = self.page.url or ""
+        if "/register/user/complete" in cur:
+            return True
+        base = (self.base or "https://www.workbuddy.ai").rstrip("/")
+        try:
+            await self.page.goto(base + "/register/user/complete",
+                                 wait_until="domcontentloaded", timeout=30000)
+        except Exception:  # noqa: BLE001
+            return True
+        await asyncio.sleep(0.8)
+        cur2 = self.page.url or ""
+        if "/register/user/complete" not in cur2:
+            try:
+                txt = (await dom.body_text(self.page, 3000)).lower()
+                if ("select registration region" not in txt
+                        and "选择注册地区" not in txt
+                        and "選擇註冊地區" not in txt):
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+        return await self.complete_region_if_needed()
+
     async def complete_signup_form(self, account) -> tuple[bool, str]:
+        await self.complete_region_if_needed()
+        # Không có form bổ sung (trang /login/started, /invite, /app...) thì
+        # thoát ngay; trước đây loop 6 bước × timeout ~5s làm treo thêm ~30s.
+        form_sels = (self._s("fullname_input") + self._s("company_input")
+                     + self._s("signup_email_input") + self._s("signup_password_input"))
+        if await dom.first_visible(self.page, form_sels, timeout_ms=800) is None:
+            return True, "không có form bổ sung"
         ident = fake_identity(account.email)
         for step in range(6):
             filled = False
