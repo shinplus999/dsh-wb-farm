@@ -84,6 +84,16 @@ async function callApi(op, extra = {}) {
   if (r.json?.ok) {
     ok(Array.isArray(r.json.accounts), 'có mảng accounts', `(${r.json.accounts.length} acc)`)
     ok(typeof r.json.total === 'number' && typeof r.json.best === 'number', 'có tổng credit', String(r.json.total))
+    {
+      const { totalCredit } = await import('../lib/engine.js')
+      const t = totalCredit([
+        { enabled: true, banned: false, remain: 120 },
+        { enabled: true, banned: true, remain: 500 },
+        { enabled: false, banned: false, remain: 300 },
+        { enabled: true, banned: false, remain: 80 },
+      ])
+      ok(Math.abs(t - 200) < 1e-9, 'tổng credit bỏ acc ban/tắt', String(t))
+    }
     for (const a of r.json.accounts) {
       console.log(`       · ${a.nickname} — ${a.remain ?? '?'} credit [${a.enabled ? 'on' : 'off'}]`)
     }

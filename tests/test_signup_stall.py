@@ -1055,6 +1055,16 @@ class CreditRefreshTests(unittest.TestCase):
                     ar._close_log()
 
 
+    def test_total_credit_excludes_banned_and_disabled(self):
+        rows = [
+            {"enabled": True, "banned": False, "remain": 120.0, "restricted_until": 0},
+            {"enabled": True, "banned": True, "remain": 500.0, "restricted_until": 0},
+            {"enabled": False, "banned": False, "remain": 300.0, "restricted_until": 0},
+            {"enabled": True, "banned": False, "remain": 80.0, "restricted_until": 0},
+        ]
+        self.assertEqual(wb_autorenew.total_credit(rows), 200.0)
+        self.assertEqual(wb_autorenew.total_credit([]), 0.0)
+
     def test_autorenewer_uses_total_credit_not_max(self):
         a = self._Acc("a", remain=200.0)
         b = self._Acc("b", remain=200.0)

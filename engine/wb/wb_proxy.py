@@ -7991,7 +7991,9 @@ def credit_balance_summary(realm=None, allowed_accounts=None):
     else:
         accounts = [
             account for account in (POOL.accounts if POOL else [])
-            if account.enabled and (
+            if account.enabled
+            and not getattr(account, "account_banned", False)
+            and (
                 not realm or realm == "all" or account.realm == realm
             )
         ]
@@ -8122,6 +8124,9 @@ def credit_grants(now=None):
     rows = []
     fetched = 0.0
     for account in (POOL.accounts if POOL else []):
+        # Acc bị ban không được cộng vào tổng credit/积分获取历史.
+        if getattr(account, "account_banned", False):
+            continue
         credits = getattr(account, "credits", None) or {}
         try:
             fetched = max(fetched, float(credits.get("updated_at") or 0))
@@ -19794,6 +19799,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
 
     attempt = 0
     saw_6004 = False
+    transient_400_hits = 0
 
     def _prepare_model_body():
         nonlocal upstream_body, rescue_stage, rescue_from_cache
@@ -20226,6 +20232,22 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     # both the scheduler and that label, so the request never gets
                     # this far for a gated model.
                     #
+                    # 400001 = MaaS nội bộ từ chối request (thường tạm thời/account-
+                    # specific). Thử account kế tiếp 1 lần trước khi trả 400 ra client.
+                    if ("400001" in detail_400
+                            or "internal maas component" in detail_400.lower()):
+                        if slot_held is not None:
+                            account_slot_release(slot_held)
+                            slot_held = None
+                        last_error = exc
+                        transient_400_hits += 1
+                        log("upstream 400 400001 on %s (transient MaaS reject) "
+                            "-> retry other account (%d/2)"
+                            % (account.uid[:8], transient_400_hits))
+                        if transient_400_hits < 2:
+                            continue
+                        raise
+                    #
                     # `raise` skips the slot release after the loop, so hand the
                     # concurrency seat back first: without this the account stays
                     # "serving 1 request" forever and every later pick skips it
@@ -20382,6 +20404,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         last_429_detail = ""
         last_403_detail = ""
         saw_6004 = False
+        transient_400_hits = 0
         transient_hits = 0
         local_net_hits = 0
         degraded_retried = False
@@ -32672,6 +32695,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._rate_limited(exc)
         except urllib.error.HTTPError as exc:
             detail = read_http_error(exc, 600).decode("utf-8", "replace")
+            log("chat upstream HTTP %s: %s" % (exc.code, detail[:400]))
             maybe_dump_11_128(exc, detail, "chat", model, fp=fp,
                               stream=want_stream,
                               client_headers=getattr(self, "headers", None))

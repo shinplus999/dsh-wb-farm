@@ -507,7 +507,8 @@ class WorkBuddy:
                 if trig is not None:
                     await trig.click()
                     await asyncio.sleep(0.5)
-                    opts = self.page.locator('.t-select-option')
+                    # Popup là portal ngoài .page-region: <ul class="dropdown-section"><li>...
+                    opts = self.page.locator('.t-popup li, ul.dropdown-section li')
                     count = await opts.count()
                     picked = False
                     for idx in range(min(count, 30)):
@@ -516,18 +517,27 @@ class WorkBuddy:
                             if not await opt.is_visible():
                                 continue
                             txt = (await opt.inner_text()).strip()
-                            if txt in ("Singapore", "新加坡") or not picked:
+                            if txt in ("Singapore", "新加坡"):
                                 await opt.click()
                                 picked = True
-                                if txt in ("Singapore", "新加坡"):
-                                    break
+                                break
                         except Exception:  # noqa: BLE001
                             continue
                     if not picked:
+                        for idx in range(min(count, 30)):
+                            opt = opts.nth(idx)
+                            try:
+                                if await opt.is_visible():
+                                    await opt.click()
+                                    picked = True
+                                    break
+                            except Exception:  # noqa: BLE001
+                                continue
+                    if not picked:
                         await dom.click_any(self.page, [
-                            '.t-select-option:has-text("Singapore")',
-                            '.t-select-option:has-text("新加坡")',
-                            '.t-select-option',
+                            '.t-popup li:has-text("Singapore")',
+                            '.t-popup li:has-text("新加坡")',
+                            '.t-popup li',
                         ], timeout_ms=3000)
                     await asyncio.sleep(0.5)
             except Exception:  # noqa: BLE001

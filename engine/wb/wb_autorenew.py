@@ -62,6 +62,8 @@ DEFAULTS = {
     "max_attempts": 3,
     "login_timeout_s": 300,
     "poll_interval_s": 1,
+    "retry_cooldown_s": 30,
+    "fail_cooldown_s": 30,
     "ref_max_uses": 5,
 }
 
@@ -1038,10 +1040,10 @@ class AutoRenewer(threading.Thread):
             tail = self._tail_log()
             self.log_fn("[autorenew] renew xong rc=%s\n%s" % (rc, tail))
             try:
-                wait = float(cfg.get("retry_cooldown_s") or 300) if rc == 0 \
-                    else float(cfg.get("fail_cooldown_s") or 900)
+                wait = float(cfg.get("retry_cooldown_s") or 30) if rc == 0 \
+                    else float(cfg.get("fail_cooldown_s") or 30)
             except (TypeError, ValueError):
-                wait = 300.0 if rc == 0 else 900.0
+                wait = 30.0
             self._next_allowed = time.time() + max(30.0, wait)
             return
 
